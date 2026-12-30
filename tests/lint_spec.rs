@@ -1,5 +1,6 @@
 use sloplint::{
-    BannedTerm, CommentStyle, FileKind, LintOptions, RuleId, lint_text, parse_terms_toml,
+    BannedTerm, CommentStyle, FileKind, LintOptions, RuleId, lint_text, parse_terms_dictionary,
+    parse_terms_toml,
 };
 
 fn sample_terms() -> Vec<BannedTerm> {
@@ -153,6 +154,78 @@ fn banned_terms_ascii_overlap_after_rejected_boundary_still_matches() {
     let diags = lint_text("prefix xa a a suffix", FileKind::Markdown, &opts);
     assert_eq!(diags.len(), 1, "unexpected diags: {diags:#?}");
     assert_eq!(diags[0].col, 11);
+}
+
+#[test]
+fn banned_terms_allow_phrases_masks_superstrings_without_merging_adjacent_phrases() {
+    let opts = LintOptions {
+        banned_terms_list: vec![
+            BannedTerm::new("浮卡", Some("悬浮卡片")),
+            BannedTerm::new("收口", Some("统一管理")),
+            BannedTerm::new("落点", Some("归属位置")),
+            BannedTerm::new("foo", None::<&str>),
+        ],
+        banned_terms_allow_phrases: vec![
+            "打开悬浮卡片".to_string(),
+            "悬浮卡片".to_string(),
+            "悬浮卡".to_string(),
+            "验收口径".to_string(),
+            "段落点击".to_string(),
+            "safe foo".to_string(),
+        ],
+        ..Default::default()
+    };
+
+    let md = "\
+点击打开悬浮卡片和悬浮卡，不要叫浮卡。
+核对验收口径与段落点击，不要写收口和落点。
+allow safe foo but flag xsafe foo and bare foo.
+";
+    let diags = lint_text(md, FileKind::Markdown, &opts);
+    let hits: Vec<(usize, &str)> = diags.iter().map(|d| (d.line, d.snippet.as_str())).collect();
+    assert_eq!(
+        hits,
+        vec![
+            (1, "浮卡"),
+            (2, "收口"),
+            (2, "落点"),
+            (3, "foo"),
+            (3, "foo"),
+        ],
+        "unexpected diags: {diags:#?}"
+    );
+
+    // Adjacent separate allow phrases must NOT coalesce to exempt a banned term spanning them.
+    let adjacent_opts = LintOptions {
+        banned_terms_list: vec![BannedTerm::new("浮卡", Some("悬浮卡片"))],
+        banned_terms_allow_phrases: vec!["悬浮".to_string(), "卡片".to_string()],
+        ..Default::default()
+    };
+    let adj_diags = lint_text("悬浮卡片", FileKind::Markdown, &adjacent_opts);
+    assert_eq!(
+        adj_diags.len(),
+        1,
+        "adjacent allow phrases must not merge: {adj_diags:#?}"
+    );
+    assert_eq!(adj_diags[0].snippet, "浮卡");
+}
+
+#[test]
+fn parse_terms_dictionary_parses_allow_phrases_and_rejects_invalid_duplicates() {
+    let dict = parse_terms_dictionary(
+        "#:schema ../schema/terms.schema.json\n\nallow-phrases = [\n  \"悬浮卡片\",\n  \"悬浮卡片\",\n  \"验收口径\",\n]\n\n[terms]\n\"浮卡\" = \"悬浮卡片\"\n",
+    )
+    .expect("valid dictionary with allow-phrases");
+    assert_eq!(dict.terms, vec![BannedTerm::new("浮卡", Some("悬浮卡片"))]);
+    assert_eq!(dict.allow_phrases, vec!["悬浮卡片", "验收口径"]);
+
+    let phrases_only =
+        parse_terms_dictionary("allow-phrases = [\"道路护栏\"]\n").expect("allow-phrases only");
+    assert!(phrases_only.terms.is_empty());
+    assert_eq!(phrases_only.allow_phrases, vec!["道路护栏"]);
+
+    assert!(parse_terms_dictionary("allow-phrases = [\"\"]\n").is_err());
+    assert!(parse_terms_dictionary("allow-phrases = [\"a\"]\nallow-phrases = [\"b\"]\n").is_err());
 }
 
 #[test]

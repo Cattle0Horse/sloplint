@@ -1,6 +1,7 @@
 //! Antigravity `Stop` lifecycle hook protocol handler.
 
 use std::{
+    collections::BTreeSet,
     io::{Read, Write},
     path::{Path, PathBuf},
 };
@@ -9,6 +10,7 @@ use crate::{
     config::load_config,
     files::{GitScope, clean_lexical_path, collect_git_files, filter_git_paths, lint_file_batch},
     json::{self, JsonValue},
+    lint::RuleId,
 };
 
 use super::args::{HookArgs, HookHost};
@@ -220,6 +222,15 @@ fn handle_antigravity_stop<E: Write>(
             "- 其余 {} 处可运行 `sloplint check --changed` 查看",
             outcome.diagnostics.len() - MAX_REPORTED_DIAGNOSTICS
         ));
+    }
+
+    let triggered_rules: BTreeSet<RuleId> = outcome
+        .diagnostics
+        .iter()
+        .map(|d| d.diagnostic.rule)
+        .collect();
+    for rule in triggered_rules {
+        lines.push(rule.false_positive_hint().to_string());
     }
 
     JsonValue::Object(vec![

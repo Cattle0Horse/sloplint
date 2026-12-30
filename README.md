@@ -26,6 +26,8 @@ docs/guide.md:21:14 [list-semicolons] 单条列表项包含 3 个中文分号（
 src/app.ts:4:4 [forbid-cjk-comments] 该路径下的源码注释禁止包含中文字符
 
 sloplint: found 5 issue(s) across 12 checked file(s)
+hint: 若「zh-slash」为误报：固定写法加入 .sloplint.toml 的 zh-slash.allow，单处豁免用 <!-- sloplint-disable-line zh-slash --> 或注释 sloplint-ignore[zh-slash]
+hint: 若「banned-terms」为误报：合法超串加入 .sloplint.toml 的 banned-terms.allow-phrases（或对应词库 allow-phrases），停用整词加入 allow-terms，单处豁免用 <!-- sloplint-disable-line banned-terms --> 或注释 sloplint-ignore[banned-terms]
 ```
 
 `--format json`：
@@ -64,15 +66,29 @@ sloplint: found 5 issue(s) across 12 checked file(s)
 
 ## 词库数据文件与配置
 
-`sloplint` 二进制本身不嵌入任何淘汰词；本仓 [presets/](presets/) 目录维护了可直接复用的 TOML 词库数据文件（如 `presets/zh-mistranslation.toml`、`presets/zh-jargon.toml`，结构见 [schema/terms.schema.json](schema/terms.schema.json)），增删词库无需重新编译二进制
+`sloplint` 二进制与本仓库均不内置默认淘汰词表，仅提供外部词库 Schema 契约（[schema/terms.schema.json](schema/terms.schema.json)）与匹配引擎。你可以在个人 `dotfiles` 或目标仓库自行维护 TOML 词库文件，增删词库无需重新编译二进制
 
-你可以直接复制这些文件到目标仓库，或在克隆本仓后通过符号链接引用，然后在 `.sloplint.toml`（完整 Schema 见 [schema/sloplint.schema.json](schema/sloplint.schema.json)）中配置：
+外部词库文件示例（支持纯数组 `words`、合法超串豁免 `allow-phrases`、附自定义说明的 `[terms]` 映射或任意组合）：
+
+```toml
+#:schema https://raw.githubusercontent.com/Cattle0Horse/sloplint/main/schema/terms.schema.json
+
+words = ["纯禁用词一", "纯禁用词二"]
+allow-phrases = ["悬浮卡片", "验收口径"]
+
+[terms]
+"浮卡" = "过度压缩简称，可改为「悬浮卡片」"
+"收口" = "自造黑话，可改为「统一管理」或「归入」"
+```
+
+在 `.sloplint.toml`（完整 Schema 见 [schema/sloplint.schema.json](schema/sloplint.schema.json)）中通过相对路径或符号链接引用，也可按仓追加词条与豁免：
 
 ```toml
 [banned-terms]
-terms-files = [".agents/terms/zh-mistranslation.toml", ".agents/terms/zh-jargon.toml"]
-words = ["纯禁用词一", "纯禁用词二"]
+terms-files = ["./terms/zh-style.toml"]
+words = ["本仓额外纯词"]
 allow-terms = ["示例放行词"]
+allow-phrases = ["道路护栏"]
 
 [banned-terms.terms]
 "旧定位词" = "项目已调整定位，删去旧称谓"
@@ -81,8 +97,6 @@ allow-terms = ["示例放行词"]
 [per-file-ignores]
 "docs/legacy/**" = ["zh-slash", "list-semicolons"]
 ```
-
-独立词库文件同样支持纯数组 `words = [...]`、附自定义说明的 `[terms]` 映射或两者混用
 
 ### 配置加载优先级
 

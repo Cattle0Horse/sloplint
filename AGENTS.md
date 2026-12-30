@@ -7,7 +7,7 @@
 - **单向分层与公开面**：[src/lib.rs](src/lib.rs) 对外仅暴露纯内存检查接口与配置类型（`cli` 为带 `#[doc(hidden)]` 的内部入口）；模块依赖严格单向无环（`main.rs` → `cli` → `files` → `config` → `lint`，`json` 为独立工具模块），`src/lint/` 保持纯内存无 I/O，文件系统遍历、`.gitignore` 与 Git 变更探测集中在 `src/files/`，由 [tests/repo_invariants.rs](tests/repo_invariants.rs) 自动检查
 - **精简依赖树**：避免引入 `clap`、`serde`、`schemars` 等过程宏依赖，仅维持 `ignore`、`lexopt` 与 `aho-corasick`（零新增传递依赖）；`.sloplint.toml` 解析与 JSON 编解码在仓库内以零依赖纯 Rust 实现
 - **派生契约自动校验**：[schema/sloplint.schema.json](schema/sloplint.schema.json)、[schema/terms.schema.json](schema/terms.schema.json)、`src/config.rs` 键集、`RULES_CATALOG` 与 `STARTER_CONFIG` 的一致性由 `just check-invariants` 强制锁定，禁止单边改动
-- **引擎与词库彻底解耦**：二进制不内置任何默认淘汰词，也不做 `include_str!` 编译期嵌入；仓库 [presets/](presets/) 目录作为纯声明式数据文件独立维护，由用户复制、克隆并创建符号链接或相对路径在 `.sloplint.toml` 的 `terms-files` 中引用，增删词库无需重新编译
+- **引擎与词库彻底解耦**：二进制与本仓库均不内置或预设淘汰词表，也不做 `include_str!` 编译期嵌入；仅提供 [schema/terms.schema.json](schema/terms.schema.json) 契约、`allow-phrases` 超串豁免与误报提示，由用户在个人配置仓库或目标仓库维护词表，通过 `terms-files` 或用户级兜底配置引用，增删词库无需重新编译
 - **配置发现与优先级**：沿当前目录向上查找 `.sloplint.toml`（遇 `.git` 闭边界停止，遇 `$HOME` 开边界停止），按命令行显式 `--config` > 项目 `.sloplint.toml` > 用户级兜底配置（`$SLOPLINT_USER_CONFIG`、`$XDG_CONFIG_HOME/sloplint/sloplint.toml`、`~/.config/sloplint/sloplint.toml`、`%APPDATA%/sloplint/sloplint.toml` 或 `~/.sloplint.toml`）解析；项目配置存在时完全屏蔽用户级配置且不合并，传 `--no-config` 或 `--isolated` 忽略全部配置文件
 - **全仓默认扫描加显式排除**：遵循 `.gitignore`，跳过常见锁文件与二进制文件；按文件类型自动路由 Markdown 正文扫描或语言专属注释扫描，不由工具内置不透明的文件白名单，按仓排除统一在 `.sloplint.toml` 的 `exclude` 或 `[per-file-ignores]` 中声明
 - **只读检查不做自动改写**：不提供自动 `fix` 或 `format` 命令，避免机械替换破坏中文语义；所有诊断给出精确 `file:line:col` 与规则 ID

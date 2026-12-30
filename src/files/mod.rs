@@ -193,6 +193,7 @@ pub(crate) fn compile_plan(config: &Config) -> CompiledLintPlan<'_> {
         zh_slash_allow: &config.zh_slash.allow,
         banned_terms: config.rules.banned_terms,
         banned_terms_list: &config.resolved_banned_terms,
+        banned_terms_allow_phrases: &config.resolved_allow_phrases,
         list_semicolons: config.rules.list_semicolons,
         list_semicolons_max: config.list_semicolons.max,
         skip_archived_decisions: config.skip_archived_decisions,

@@ -4,14 +4,22 @@ use std::collections::{HashMap, HashSet};
 
 use super::BannedTerm;
 
-/// Parses a standalone term dictionary file supporting top-level `words = [...]`
-/// and/or `[terms]` (`"term" = "optional note"`).
-pub fn parse_terms_toml(input: &str) -> Result<Vec<BannedTerm>, String> {
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TermsDictionary {
+    pub terms: Vec<BannedTerm>,
+    pub allow_phrases: Vec<String>,
+}
+
+/// Parses a standalone term dictionary file supporting top-level `words = [...]`,
+/// `allow-phrases = [...]`, and/or `[terms]` (`"term" = "optional note"`).
+pub fn parse_terms_dictionary(input: &str) -> Result<TermsDictionary, String> {
     let mut section = "";
     let mut saw_any = false;
     let mut saw_terms_table = false;
     let mut saw_words_key = false;
+    let mut saw_allow_phrases_key = false;
     let mut plain_words: Vec<String> = Vec::new();
+    let mut allow_phrases: Vec<String> = Vec::new();
     let mut mapped_terms: Vec<BannedTerm> = Vec::new();
     let mut seen_mapped_keys: HashSet<String> = HashSet::new();
 
@@ -61,29 +69,39 @@ pub fn parse_terms_toml(input: &str) -> Result<Vec<BannedTerm>, String> {
             continue;
         }
 
-        // Top-level keys: only `words = [...]` is permitted outside `[terms]`.
+        // Top-level keys: only `words = [...]` and `allow-phrases = [...]` are permitted outside `[terms]`.
         let Some((raw_key, raw_rhs)) = line.split_once('=') else {
             return Err(format!(
-                "line {line_no}: expected `words = [...]` or `[terms]` table"
+                "line {line_no}: expected `words = [...]`, `allow-phrases = [...]`, or `[terms]` table"
             ));
         };
         let key = raw_key.trim();
-        if key != "words" {
-            return Err(format!(
-                "line {line_no}: unknown top-level key `{key}` (expected `words` or `[terms]`)"
-            ));
+        match key {
+            "words" => {
+                if saw_words_key {
+                    return Err(format!("line {line_no}: duplicate key `words`"));
+                }
+                saw_words_key = true;
+            }
+            "allow-phrases" => {
+                if saw_allow_phrases_key {
+                    return Err(format!("line {line_no}: duplicate key `allow-phrases`"));
+                }
+                saw_allow_phrases_key = true;
+            }
+            _ => {
+                return Err(format!(
+                    "line {line_no}: unknown top-level key `{key}` (expected `words`, `allow-phrases`, or `[terms]`)"
+                ));
+            }
         }
-        if saw_words_key {
-            return Err(format!("line {line_no}: duplicate key `words`"));
-        }
-        saw_words_key = true;
 
         let mut rhs = raw_rhs.trim().to_string();
         if rhs.starts_with('[') && !array_is_closed(&rhs) {
             loop {
                 idx += 1;
                 if idx >= lines.len() {
-                    return Err(format!("line {line_no}: unterminated array for `words`"));
+                    return Err(format!("line {line_no}: unterminated array for `{key}`"));
                 }
                 let next_part = strip_toml_comment(lines[idx]).trim();
                 if !next_part.is_empty() {
@@ -97,24 +115,28 @@ pub fn parse_terms_toml(input: &str) -> Result<Vec<BannedTerm>, String> {
         }
         if !rhs.starts_with('[') || !rhs.ends_with(']') {
             return Err(format!(
-                "line {line_no}: `words` must be an array of strings"
+                "line {line_no}: `{key}` must be an array of strings"
             ));
         }
         let parsed = parse_string_array(&rhs[1..rhs.len() - 1], line_no)?;
-        for word in parsed {
-            if word.is_empty() {
+        for item in parsed {
+            if item.is_empty() {
                 return Err(format!(
-                    "line {line_no}: `words` cannot contain empty strings"
+                    "line {line_no}: `{key}` cannot contain empty strings"
                 ));
             }
-            plain_words.push(word);
+            if key == "words" {
+                plain_words.push(item);
+            } else {
+                allow_phrases.push(item);
+            }
         }
         saw_any = true;
         idx += 1;
     }
 
     if !saw_any {
-        return Err("missing required `words` array or `[terms]` table".to_string());
+        return Err("missing required `words`, `allow-phrases`, or `[terms]` table".to_string());
     }
 
     let mut merged: Vec<BannedTerm> = Vec::new();
@@ -139,7 +161,23 @@ pub fn parse_terms_toml(input: &str) -> Result<Vec<BannedTerm>, String> {
         }
     }
 
-    Ok(merged)
+    let mut dedup_phrases = Vec::new();
+    let mut seen_phrases: HashSet<String> = HashSet::new();
+    for phrase in allow_phrases {
+        if seen_phrases.insert(phrase.clone()) {
+            dedup_phrases.push(phrase);
+        }
+    }
+
+    Ok(TermsDictionary {
+        terms: merged,
+        allow_phrases: dedup_phrases,
+    })
+}
+
+/// Parses a standalone term dictionary file and returns its resolved banned terms.
+pub fn parse_terms_toml(input: &str) -> Result<Vec<BannedTerm>, String> {
+    parse_terms_dictionary(input).map(|dict| dict.terms)
 }
 
 /// Parses a single TOML `"term" = "note"` entry (also used by `[banned-terms.terms]`).

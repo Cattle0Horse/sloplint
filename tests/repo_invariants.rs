@@ -1,6 +1,6 @@
 //! Repository engineering invariants:
 //! 1. Strict acyclic module layering and pure in-memory `src/lint/` boundary.
-//! 2. 1-to-1 sync across JSON Schemas, config parser key sets, `RULES_CATALOG`, `STARTER_CONFIG`, and `presets/*.toml`.
+//! 2. 1-to-1 sync across JSON Schemas, config parser key sets, `RULES_CATALOG`, and `STARTER_CONFIG`.
 //! 3. Lean dependency budget in `Cargo.toml`.
 //! 4. `justfile` group/umbrella discipline and Markdown doc recipe/link integrity.
 
@@ -16,7 +16,6 @@ use sloplint::{
     config::{
         SCHEMA_SECTION_KEYS, SCHEMA_TOP_KEYS, SCHEMA_TOP_TABLES, SCHEMA_URL, parse_config_str,
     },
-    parse_terms_toml,
 };
 
 fn repo_root() -> PathBuf {
@@ -179,7 +178,7 @@ fn module_layering_and_pure_lint_boundary_hold_with_falsifier() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Schema <-> Parser <-> Catalog <-> Starter Config <-> Presets sync
+// 2. Schema <-> Parser <-> Catalog <-> Starter Config sync
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
@@ -318,7 +317,7 @@ fn parse_mini_json(src: &str) -> MiniJson {
 }
 
 #[test]
-fn schemas_parser_catalog_starter_config_and_presets_stay_in_sync() {
+fn schemas_parser_catalog_and_starter_config_stay_in_sync() {
     let root = repo_root();
 
     // 1. Check `schema/sloplint.schema.json` matches parser constants 1-to-1.
@@ -400,26 +399,14 @@ fn schemas_parser_catalog_starter_config_and_presets_stay_in_sync() {
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(terms_props, BTreeSet::from(["terms", "words"]));
+    assert_eq!(
+        terms_props,
+        BTreeSet::from(["allow-phrases", "terms", "words"])
+    );
 
     // 4. Check `STARTER_CONFIG` declares SCHEMA_URL and parses cleanly.
     assert!(STARTER_CONFIG.contains(SCHEMA_URL));
     parse_config_str(STARTER_CONFIG).expect("STARTER_CONFIG must parse cleanly");
-
-    // 5. Check every `presets/*.toml` file parses cleanly.
-    let presets_dir = root.join("presets");
-    let mut preset_count = 0;
-    for entry in fs::read_dir(&presets_dir).expect("read presets dir") {
-        let path = entry.expect("preset entry").path();
-        if path.extension().is_some_and(|e| e == "toml") {
-            let raw = fs::read_to_string(&path).expect("read preset file");
-            let parsed = parse_terms_toml(&raw)
-                .unwrap_or_else(|err| panic!("invalid preset `{}`: {err}", path.display()));
-            assert!(!parsed.is_empty(), "preset `{}` is empty", path.display());
-            preset_count += 1;
-        }
-    }
-    assert!(preset_count >= 2);
 }
 
 // ---------------------------------------------------------------------------

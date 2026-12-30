@@ -98,13 +98,33 @@ pub(super) fn check_banned_terms(
     };
 
     let entries = &plan.compiled_terms.entries;
+    let allow_is_ascii = &plan.compiled_terms.allow_is_ascii;
+    let banned_count = entries.len();
+
     let mut raw_matches: Vec<(usize, usize, usize)> = Vec::new();
+    let mut allow_spans: Vec<(usize, usize)> = Vec::new();
     for mat in automaton.find_overlapping_iter(text) {
-        raw_matches.push((mat.start(), mat.end(), mat.pattern().as_usize()));
+        let pid = mat.pattern().as_usize();
+        if pid < banned_count {
+            raw_matches.push((mat.start(), mat.end(), pid));
+        } else {
+            let start = mat.start();
+            let end = mat.end();
+            if allow_is_ascii[pid - banned_count] && !has_ascii_word_boundaries(text, start, end) {
+                continue;
+            }
+            allow_spans.push((start, end));
+        }
     }
     if raw_matches.is_empty() {
         return;
     }
+
+    // Prune dominated allow-spans (NOT coalescing adjacent ones, so separate phrases like
+    // `"A"` and `"B"` never merge to falsely exempt a banned term spanning the boundary).
+    // Retained intervals have strictly increasing `start` and strictly increasing `end`,
+    // allowing an O(A + B) single sweep for exact single-phrase coverage.
+    let active_allows = prune_dominated_spans(allow_spans);
 
     // Sort by `(start, pid)` so column counting is a single linear sweep and
     // per-pattern non-overlap tracking skips rejected boundary hits cleanly.
@@ -113,25 +133,28 @@ pub(super) fn check_banned_terms(
     let mut last_emitted_end = vec![0usize; entries.len()];
     let mut byte_cursor = 0usize;
     let mut char_cursor = 0usize;
+    let mut allow_idx = 0usize;
 
     for (byte_start, byte_end, pid) in raw_matches {
         if byte_start < last_emitted_end[pid] {
             continue;
         }
 
-        let entry = &entries[pid];
-        if entry.is_ascii {
-            let prev_is_ident = text[..byte_start]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-            let next_is_ident = text[byte_end..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-            if prev_is_ident || next_is_ident {
+        if !active_allows.is_empty() {
+            while allow_idx + 1 < active_allows.len()
+                && active_allows[allow_idx + 1].0 <= byte_start
+            {
+                allow_idx += 1;
+            }
+            let (as_start, as_end) = active_allows[allow_idx];
+            if as_start <= byte_start && byte_end <= as_end {
                 continue;
             }
+        }
+
+        let entry = &entries[pid];
+        if entry.is_ascii && !has_ascii_word_boundaries(text, byte_start, byte_end) {
+            continue;
         }
 
         last_emitted_end[pid] = byte_end;
@@ -154,6 +177,34 @@ pub(super) fn check_banned_terms(
             snippet: entry.term.clone(),
         });
     }
+}
+
+fn has_ascii_word_boundaries(text: &str, byte_start: usize, byte_end: usize) -> bool {
+    let prev_is_ident = text[..byte_start]
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    let next_is_ident = text[byte_end..]
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    !prev_is_ident && !next_is_ident
+}
+
+fn prune_dominated_spans(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if spans.len() <= 1 {
+        return spans;
+    }
+    spans.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut kept: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    let mut max_end = 0usize;
+    for (start, end) in spans {
+        if end > max_end {
+            kept.push((start, end));
+            max_end = end;
+        }
+    }
+    kept
 }
 
 /// Checks `forbid-cjk-comments` on an extracted code comment line.

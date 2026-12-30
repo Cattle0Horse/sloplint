@@ -15,11 +15,9 @@ forbid-cjk-comments = true
 allow = []
 
 [banned-terms]
-terms-files = [
-  "presets/zh-mistranslation.toml",
-  "presets/zh-jargon.toml",
-]
+terms-files = []
 allow-terms = []
+allow-phrases = []
 
 [list-semicolons]
 max = 2

@@ -37,12 +37,14 @@ forbid-cjk-comments = false
 allow = []
 
 [banned-terms]
-# Paths (relative to .sloplint.toml or symlinks) to TOML term dictionaries (see presets/*.toml)
+# Paths (relative to .sloplint.toml or symlinks) to external TOML term dictionaries (schema/terms.schema.json)
 terms-files = []
 # Plain list of banned terms without extra explanation
 words = []
-# Terms explicitly exempted from loaded terms-files
+# Exact banned terms explicitly removed from loaded terms-files
 allow-terms = []
+# Safe superstring phrases exempted when they cover a banned term match
+allow-phrases = []
 
 [banned-terms.terms]
 # Banned terms with optional explanation or rewrite guidance: \"term\" = \"note\" (or \"\")

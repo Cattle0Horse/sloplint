@@ -9,7 +9,7 @@ use std::{
 use ignore::overrides::OverrideBuilder;
 
 use crate::lint::{
-    BannedTerm, LintOptions, RuleId, parse_terms_toml,
+    BannedTerm, LintOptions, RuleId, parse_terms_dictionary,
     terms::{
         array_is_closed, parse_string_array, parse_term_assignment, parse_toml_key,
         strip_toml_comment,
@@ -63,7 +63,13 @@ pub const SCHEMA_SECTION_KEYS: &[(&str, &[&str])] = &[
     ("zh-slash", &["allow"]),
     (
         "banned-terms",
-        &["terms-files", "words", "allow-terms", "terms"],
+        &[
+            "terms-files",
+            "words",
+            "allow-terms",
+            "allow-phrases",
+            "terms",
+        ],
     ),
     ("list-semicolons", &["max"]),
     ("forbid-cjk-comments", &["paths"]),
@@ -83,6 +89,8 @@ pub struct Config {
     pub per_file_ignores: Vec<(String, Vec<RuleId>)>,
     /// Merged banned terms resolved from `terms-files`, `words`, inline `terms`, minus `allow-terms`.
     pub resolved_banned_terms: Vec<BannedTerm>,
+    /// Merged superstring allow-phrases resolved from `terms-files` and `banned-terms.allow-phrases`.
+    pub resolved_allow_phrases: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +112,7 @@ pub struct BannedTermsConfig {
     pub terms_files: Vec<String>,
     pub words: Vec<String>,
     pub allow_terms: Vec<String>,
+    pub allow_phrases: Vec<String>,
     pub terms: Vec<BannedTerm>,
 }
 
@@ -136,6 +145,7 @@ impl Default for Config {
             forbid_cjk_comments: ForbidCjkCommentsConfig::default(),
             per_file_ignores: Vec::new(),
             resolved_banned_terms: Vec::new(),
+            resolved_allow_phrases: Vec::new(),
         }
     }
 }
@@ -148,6 +158,7 @@ impl Config {
             zh_slash_allow: self.zh_slash.allow.clone(),
             banned_terms: self.rules.banned_terms,
             banned_terms_list: self.resolved_banned_terms.clone(),
+            banned_terms_allow_phrases: self.resolved_allow_phrases.clone(),
             list_semicolons: self.rules.list_semicolons,
             list_semicolons_max: self.list_semicolons.max,
             forbid_cjk_comments: forbid_cjk_for_file,
@@ -173,11 +184,13 @@ impl Config {
     }
 
     /// Resolves `terms-files` (resolved relative to `base_dir`, following symlinks),
-    /// `words`, and inline `terms` while applying `allow-terms` exemptions in linear time.
-    /// Later entries override earlier notes.
+    /// `words`, inline `terms`, and `allow-phrases` while applying `allow-terms` exemptions
+    /// in linear time. Later entries override earlier notes.
     pub fn resolve_banned_terms(&mut self, base_dir: &Path) -> Result<(), String> {
         let mut merged: Vec<BannedTerm> = Vec::new();
         let mut index_by_term: HashMap<String, usize> = HashMap::new();
+        let mut merged_phrases: Vec<String> = Vec::new();
+        let mut seen_phrases: HashSet<String> = HashSet::new();
 
         for raw_path in &self.banned_terms.terms_files {
             let trimmed = raw_path.trim();
@@ -193,10 +206,15 @@ impl Config {
             let raw = fs::read_to_string(&full_path).map_err(|err| {
                 format!("failed to read banned-terms.terms-files entry `{raw_path}`: {err}")
             })?;
-            let entries = parse_terms_toml(&raw)
+            let dict = parse_terms_dictionary(&raw)
                 .map_err(|err| format!("invalid terms file `{raw_path}`: {err}"))?;
-            for entry in entries {
+            for entry in dict.terms {
                 upsert_term(&mut merged, &mut index_by_term, entry, true);
+            }
+            for phrase in dict.allow_phrases {
+                if seen_phrases.insert(phrase.clone()) {
+                    merged_phrases.push(phrase);
+                }
             }
         }
 
@@ -216,6 +234,12 @@ impl Config {
             upsert_term(&mut merged, &mut index_by_term, entry.clone(), true);
         }
 
+        for phrase in &self.banned_terms.allow_phrases {
+            if seen_phrases.insert(phrase.clone()) {
+                merged_phrases.push(phrase.clone());
+            }
+        }
+
         if !self.banned_terms.allow_terms.is_empty() {
             let allowed: HashSet<&str> = self
                 .banned_terms
@@ -227,6 +251,7 @@ impl Config {
         }
 
         self.resolved_banned_terms = merged;
+        self.resolved_allow_phrases = merged_phrases;
         Ok(())
     }
 }
@@ -725,6 +750,9 @@ fn apply_setting(
         ("banned-terms", "allow-terms") => {
             config.banned_terms.allow_terms = expect_non_empty_array(value)?;
         }
+        ("banned-terms", "allow-phrases") => {
+            config.banned_terms.allow_phrases = expect_non_empty_array(value)?;
+        }
         ("list-semicolons", "max") => config.list_semicolons.max = expect_int(value)?,
         ("forbid-cjk-comments", "paths") => {
             config.forbid_cjk_comments.paths = expect_array(value)?;
@@ -822,8 +850,9 @@ zh-slash-mixed = false
 forbid-cjk-comments = true
 
 [banned-terms]
-terms-files = ["./presets/zh-mistranslation.toml", "./presets/zh-jargon.toml"]
+terms-files = ["./terms/a.toml", "./terms/b.toml"]
 allow-terms = ["秒级"]
+allow-phrases = ["悬浮卡片"]
 
 [banned-terms.terms]
 "演示站" = "个人博客"
@@ -845,12 +874,10 @@ paths = ["src/**"]
         assert!(cfg.rules.forbid_cjk_comments);
         assert_eq!(
             cfg.banned_terms.terms_files,
-            vec![
-                "./presets/zh-mistranslation.toml",
-                "./presets/zh-jargon.toml"
-            ]
+            vec!["./terms/a.toml", "./terms/b.toml"]
         );
         assert_eq!(cfg.banned_terms.allow_terms, vec!["秒级"]);
+        assert_eq!(cfg.banned_terms.allow_phrases, vec!["悬浮卡片"]);
         assert_eq!(
             cfg.banned_terms.terms,
             vec![

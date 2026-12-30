@@ -9,7 +9,7 @@ use std::fmt;
 
 use aho_corasick::AhoCorasick;
 
-pub use terms::parse_terms_toml;
+pub use terms::{TermsDictionary, parse_terms_dictionary, parse_terms_toml};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BannedTerm {
@@ -48,6 +48,23 @@ impl RuleId {
             Self::BannedTerms => "banned-terms",
             Self::ListSemicolons => "list-semicolons",
             Self::ForbidCjkComments => "forbid-cjk-comments",
+        }
+    }
+
+    pub const fn false_positive_hint(self) -> &'static str {
+        match self {
+            Self::ZhSlash => {
+                "若「zh-slash」为误报：固定写法加入 .sloplint.toml 的 zh-slash.allow，单处豁免用 <!-- sloplint-disable-line zh-slash --> 或注释 sloplint-ignore[zh-slash]"
+            }
+            Self::BannedTerms => {
+                "若「banned-terms」为误报：合法超串加入 .sloplint.toml 的 banned-terms.allow-phrases（或对应词库 allow-phrases），停用整词加入 allow-terms，单处豁免用 <!-- sloplint-disable-line banned-terms --> 或注释 sloplint-ignore[banned-terms]"
+            }
+            Self::ListSemicolons => {
+                "若「list-semicolons」为误报：调整 .sloplint.toml 的 list-semicolons.max，单处豁免用 <!-- sloplint-disable-line list-semicolons -->"
+            }
+            Self::ForbidCjkComments => {
+                "若「forbid-cjk-comments」为误报：调整 .sloplint.toml 的 forbid-cjk-comments.paths 或 [per-file-ignores]，单处豁免用注释 sloplint-ignore[forbid-cjk-comments]"
+            }
         }
     }
 
@@ -95,12 +112,13 @@ const RULES_CATALOG: &[RuleInfo] = &[
         summary: "拦截仓库通过 terms-files 或内联词表配置的禁用词（工具不内置默认词表）",
         example_bad: "在 .sloplint.toml 引用词表文件或声明内联词后，命中已禁用表述",
         example_good: "按词表中的说明改写为直白表达",
-        ignore_hint: "Markdown: <!-- sloplint-disable-line banned-terms --> | 注释: sloplint-ignore[banned-terms]",
+        ignore_hint: "合法超串: banned-terms.allow-phrases | 停用整词: banned-terms.allow-terms | 行内: <!-- sloplint-disable-line banned-terms --> 或 sloplint-ignore[banned-terms]",
         config_keys: &[
             "rules.banned-terms",
             "banned-terms.terms-files",
             "banned-terms.words",
             "banned-terms.allow-terms",
+            "banned-terms.allow-phrases",
             "banned-terms.terms",
         ],
     },
@@ -164,6 +182,8 @@ pub struct LintOptions {
     /// Active banned terms after resolving external terms-files, inline words/terms, and allow-terms.
     /// Empty by default (no built-in terms are enabled automatically).
     pub banned_terms_list: Vec<BannedTerm>,
+    /// Safe superstring phrases exempted whenever they cover a banned-term match.
+    pub banned_terms_allow_phrases: Vec<String>,
     pub list_semicolons: bool,
     pub list_semicolons_max: usize,
     pub forbid_cjk_comments: bool,
@@ -178,6 +198,7 @@ impl Default for LintOptions {
             zh_slash_allow: Vec::new(),
             banned_terms: true,
             banned_terms_list: Vec::new(),
+            banned_terms_allow_phrases: Vec::new(),
             list_semicolons: true,
             list_semicolons_max: 2,
             forbid_cjk_comments: false,
@@ -194,11 +215,14 @@ pub(super) struct CompiledTerm {
 
 pub(crate) struct CompiledTerms {
     pub(super) automaton: Option<AhoCorasick>,
+    /// Pattern IDs `0..entries.len()` are banned terms; IDs `entries.len()..` are allow phrases.
     pub(super) entries: Vec<CompiledTerm>,
+    /// Whether each allow-phrase pattern (`pid - entries.len()`) is pure ASCII and needs word boundaries.
+    pub(super) allow_is_ascii: Vec<bool>,
 }
 
 impl CompiledTerms {
-    pub(crate) fn build(terms: &[BannedTerm]) -> Self {
+    pub(crate) fn build(terms: &[BannedTerm], allow_phrases: &[String]) -> Self {
         let entries: Vec<CompiledTerm> = terms
             .iter()
             .filter(|entry| !entry.term.is_empty())
@@ -208,12 +232,29 @@ impl CompiledTerms {
                 note: entry.note.clone(),
             })
             .collect();
-        let automaton = if entries.is_empty() {
-            None
-        } else {
-            AhoCorasick::new(entries.iter().map(|e| e.term.as_str())).ok()
-        };
-        Self { automaton, entries }
+        if entries.is_empty() {
+            return Self {
+                automaton: None,
+                entries,
+                allow_is_ascii: Vec::new(),
+            };
+        }
+        let filtered_allows: Vec<&str> = allow_phrases
+            .iter()
+            .map(String::as_str)
+            .filter(|phrase| !phrase.is_empty())
+            .collect();
+        let allow_is_ascii: Vec<bool> = filtered_allows.iter().map(|p| p.is_ascii()).collect();
+        let patterns = entries
+            .iter()
+            .map(|e| e.term.as_str())
+            .chain(filtered_allows);
+        let automaton = AhoCorasick::new(patterns).ok();
+        Self {
+            automaton,
+            entries,
+            allow_is_ascii,
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -246,6 +287,7 @@ pub(crate) struct LintPlanSpec<'a> {
     pub(crate) zh_slash_allow: &'a [String],
     pub(crate) banned_terms: bool,
     pub(crate) banned_terms_list: &'a [BannedTerm],
+    pub(crate) banned_terms_allow_phrases: &'a [String],
     pub(crate) list_semicolons: bool,
     pub(crate) list_semicolons_max: usize,
     pub(crate) skip_archived_decisions: bool,
@@ -254,11 +296,12 @@ pub(crate) struct LintPlanSpec<'a> {
 impl<'a> CompiledLintPlan<'a> {
     pub(crate) fn compile(spec: LintPlanSpec<'a>) -> Self {
         let compiled_terms = if spec.banned_terms {
-            CompiledTerms::build(spec.banned_terms_list)
+            CompiledTerms::build(spec.banned_terms_list, spec.banned_terms_allow_phrases)
         } else {
             CompiledTerms {
                 automaton: None,
                 entries: Vec::new(),
+                allow_is_ascii: Vec::new(),
             }
         };
         Self {
@@ -298,6 +341,7 @@ pub fn lint_text(content: &str, kind: FileKind, options: &LintOptions) -> Vec<Di
         zh_slash_allow: &options.zh_slash_allow,
         banned_terms: options.banned_terms,
         banned_terms_list: &options.banned_terms_list,
+        banned_terms_allow_phrases: &options.banned_terms_allow_phrases,
         list_semicolons: options.list_semicolons,
         list_semicolons_max: options.list_semicolons_max,
         skip_archived_decisions: options.skip_archived_decisions,

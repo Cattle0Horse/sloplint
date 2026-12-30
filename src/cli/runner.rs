@@ -1,6 +1,7 @@
 //! Subcommand execution and output formatting (`text`, `json`, `github`).
 
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     io::{Read, Write},
     path::Path,
@@ -250,6 +251,14 @@ fn emit_diagnostics<W: Write>(
                     outcome.diagnostics.len(),
                     outcome.checked_files
                 );
+                let triggered_rules: BTreeSet<RuleId> = outcome
+                    .diagnostics
+                    .iter()
+                    .map(|d| d.diagnostic.rule)
+                    .collect();
+                for rule in triggered_rules {
+                    let _ = writeln!(stdout, "hint: {}", rule.false_positive_hint());
+                }
             }
         }
         OutputFormat::Json => {
@@ -357,7 +366,7 @@ fn run_rules<W: Write>(rule_opt: Option<RuleId>, mut stdout: W) {
     }
     let _ = writeln!(
         stdout,
-        "\nNote: `banned-terms` ships with no default terms; configure `banned-terms.terms-files` (see `presets/*.toml`), `banned-terms.words`, or `[banned-terms.terms]`."
+        "\nNote: `banned-terms` ships with no default terms; configure `banned-terms.terms-files` (schema/terms.schema.json), `banned-terms.words`, or `[banned-terms.terms]`."
     );
     let _ = writeln!(
         stdout,
@@ -447,11 +456,12 @@ fn run_config<W: Write, E: Write>(
             let _ = writeln!(stdout, "zh-slash.allow:          {:?}", cfg.zh_slash.allow);
             let _ = writeln!(
                 stdout,
-                "banned-terms:            terms-files={:?}, words={}, mapped={}, allow={:?}, active={}",
+                "banned-terms:            terms-files={:?}, words={}, mapped={}, allow-terms={:?}, allow-phrases={}, active={}",
                 cfg.banned_terms.terms_files,
                 cfg.banned_terms.words.len(),
                 cfg.banned_terms.terms.len(),
                 cfg.banned_terms.allow_terms,
+                cfg.resolved_allow_phrases.len(),
                 cfg.resolved_banned_terms.len()
             );
             let _ = writeln!(

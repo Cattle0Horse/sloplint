@@ -14,6 +14,6 @@ mod json;
 mod lint;
 
 pub use lint::{
-    BannedTerm, CommentStyle, Diagnostic, FileKind, LintOptions, RuleId, RuleInfo, all_rules,
-    lint_text, parse_terms_toml,
+    BannedTerm, CommentStyle, Diagnostic, FileKind, LintOptions, RuleId, RuleInfo, TermsDictionary,
+    all_rules, lint_text, parse_terms_dictionary, parse_terms_toml,
 };

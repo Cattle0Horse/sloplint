@@ -85,7 +85,13 @@
           "type": "array",
           "items": { "type": "string" },
           "default": [],
-          "description": "Terms explicitly exempted from loaded terms-files."
+          "description": "Exact banned term keys explicitly removed from loaded terms-files."
+        },
+        "allow-phrases": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Safe superstring phrases exempted when they cover a banned term match without disabling the banned term elsewhere."
         },
         "terms": {
           "type": "object",

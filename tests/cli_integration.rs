@@ -86,7 +86,7 @@ fn check_supports_terms_files_per_file_ignores_path_normalization_and_formats() 
     let dir = TempDir::new("cli-paths");
     dir.write(
         "dict/shared.toml",
-        "words = [\"纯禁用词\"]\n\n[terms]\n\"护栏\" = \"静态检查\"\n\"秒级\" = \"可验证行为边界\"\n",
+        "words = [\"纯禁用词\"]\nallow-phrases = [\"悬浮卡片\"]\n\n[terms]\n\"浮卡\" = \"悬浮卡片\"\n\"护栏\" = \"静态检查\"\n\"秒级\" = \"可验证行为边界\"\n",
     );
     dir.write(
         ".sloplint.toml",
@@ -103,6 +103,7 @@ paths = ["src/**"]
 terms-files = ["dict/shared.toml"]
 words = ["内联纯词"]
 allow-terms = ["秒级"]
+allow-phrases = ["道路护栏"]
 
 [banned-terms.terms]
 "旧词" = "新词"
@@ -111,7 +112,10 @@ allow-terms = ["秒级"]
 "docs/legacy.md" = ["zh-slash"]
 "#,
     );
-    dir.write("AGENTS.md", "# 指南\n\n干净的中文文档，秒级已放行。\n");
+    dir.write(
+        "AGENTS.md",
+        "# 指南\n\n干净的中文文档，秒级已放行，悬浮卡片与道路护栏也放行。\n",
+    );
     dir.write(
         "docs/bad.md",
         "# 说明\n\n检查构建/浏览器、护栏、纯禁用词、内联纯词和旧词。\n",
@@ -138,11 +142,14 @@ allow-terms = ["秒级"]
     let (code, stdout, _) = invoke(&dir.path, &["check", "--no-ignore", "content/post.md"], "");
     assert_eq!(code, EXIT_VIOLATIONS, "{stdout}");
 
-    // `[per-file-ignores]` suppresses only `zh-slash` on `docs/legacy.md`, keeping `banned-terms`.
+    // `[per-file-ignores]` suppresses only `zh-slash` on `docs/legacy.md`, keeping `banned-terms`
+    // and emitting only the `banned-terms` false-positive hint.
     let (code, stdout, _) = invoke(&dir.path, &["check", "docs/legacy.md"], "");
     assert_eq!(code, EXIT_VIOLATIONS, "{stdout}");
     assert!(stdout.contains("[banned-terms]"), "{stdout}");
+    assert!(stdout.contains("banned-terms.allow-phrases"), "{stdout}");
     assert!(!stdout.contains("[zh-slash]"), "{stdout}");
+    assert!(!stdout.contains("zh-slash.allow"), "{stdout}");
 
     // Explicit directory scans only files within that directory and emits JSON cleanly.
     let (code, stdout, _) = invoke(&dir.path, &["check", "--format", "json", "docs"], "");
@@ -242,6 +249,7 @@ fn antigravity_stop_hook_respects_loop_guards_relative_cwd_and_dry_run() {
     assert_eq!(code, EXIT_OK);
     assert!(stdout.contains("\"decision\": \"continue\""), "{stdout}");
     assert!(stdout.contains("new.md:3"), "{stdout}");
+    assert!(stdout.contains("banned-terms.allow-phrases"), "{stdout}");
     assert!(stderr.contains("dry-run"), "{stderr}");
 
     // Loop protection: continuationActive = true must always allow stop (`{}`).

@@ -107,7 +107,7 @@ id = "sloplint-config-check"
 name = "Validate .sloplint.toml and referenced terms-files against schema and known keys"
 entry = "cargo run --quiet --locked -- config check --require-schema"
 language = "system"
-files = "(^\\.sloplint\\.toml$|^presets/.*\\.toml$|^schema/.*\\.json$)"
+files = "(^\\.sloplint\\.toml$|^schema/.*\\.json$)"
 pass_filenames = false
 
 [[repos.hooks]]
