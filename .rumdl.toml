@@ -1,0 +1,18 @@
+#:schema https://raw.githubusercontent.com/rvben/rumdl/refs/heads/main/rumdl.schema.json
+
+[global]
+exclude = [
+  ".git",
+  ".rumdl_cache",
+  "target/**",
+]
+respect-gitignore = true
+cache = true
+cache-dir = ".rumdl_cache"
+
+[MD013]
+enabled = false
+
+[MD029]
+enabled = true
+style = "ordered"

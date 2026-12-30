@@ -1,0 +1,23 @@
+[package]
+name = "sloplint"
+# Cargo requires SemVer without leading zeros; actual releases use CalVer date tags
+# (`YYYY.MM.DD[.N]`) injected via `SLOPLINT_VERSION` at release build time.
+version = "0.1.0"
+edition = "2024"
+description = "Static linter for LLM expression quirks, jargon, and comment quality in docs and code"
+repository = "https://github.com/Cattle0Horse/sloplint"
+license = "MIT"
+
+[[bin]]
+name = "sloplint"
+path = "src/main.rs"
+
+[dependencies]
+aho-corasick = "1.1"
+ignore = "0.4"
+lexopt = "0.3"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

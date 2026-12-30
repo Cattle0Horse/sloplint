@@ -1,0 +1,23 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/Cattle0Horse/sloplint/main/schema/terms.schema.json",
+  "title": "sloplint terms dictionary",
+  "type": "object",
+  "additionalProperties": false,
+  "anyOf": [{ "required": ["words"] }, { "required": ["terms"] }],
+  "properties": {
+    "words": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": [],
+      "description": "Plain list of banned terms without custom explanation notes."
+    },
+    "terms": {
+      "type": "object",
+      "description": "Map of banned term to optional free-form explanation, reason, or rewrite hint (empty string omits note).",
+      "additionalProperties": {
+        "type": "string"
+      }
+    }
+  }
+}

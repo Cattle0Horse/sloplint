@@ -1,0 +1,7 @@
+- id: sloplint
+  name: Check LLM expression quirks and comment quality
+  description: Checks Markdown documents and code/config comments for LLM jargon, Chinese slash misuse, and overloaded list items.
+  entry: sloplint check
+  language: rust
+  types: [text]
+  require_serial: false

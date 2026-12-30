@@ -1,0 +1,143 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/Cattle0Horse/sloplint/main/schema/sloplint.schema.json",
+  "title": "sloplint configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "include": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": [],
+      "description": "Optional global relative path globs to include; empty scans all supported files respecting .gitignore."
+    },
+    "exclude": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": [],
+      "description": "Relative path globs excluded from scanning."
+    },
+    "skip-archived-decisions": {
+      "type": "boolean",
+      "default": true,
+      "description": "Skip Markdown decision records whose YAML frontmatter declares status: superseded or rejected."
+    },
+    "rules": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "zh-slash": {
+          "type": "boolean",
+          "default": true,
+          "description": "Disallow using '/' instead of Chinese punctuation or conjunctions in prose and Chinese comments."
+        },
+        "zh-slash-mixed": {
+          "type": "boolean",
+          "default": true,
+          "description": "Also flag mixed CJK/ASCII slash expressions (such as 'API / 标识符' or 'MDX/旁注')."
+        },
+        "banned-terms": {
+          "type": "boolean",
+          "default": true,
+          "description": "Flag terms configured via terms-files, words, or [banned-terms.terms]."
+        },
+        "list-semicolons": {
+          "type": "boolean",
+          "default": true,
+          "description": "Flag single Markdown list items containing more than list-semicolons.max Chinese semicolons."
+        },
+        "forbid-cjk-comments": {
+          "type": "boolean",
+          "default": false,
+          "description": "Forbid CJK characters in code comments inside forbid-cjk-comments.paths."
+        }
+      }
+    },
+    "zh-slash": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allow": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Literal slash snippets explicitly allowed in this repository."
+        }
+      }
+    },
+    "banned-terms": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "terms-files": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Paths (relative to .sloplint.toml or symlinks) to TOML term dictionary files matching schema/terms.schema.json."
+        },
+        "words": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Inline plain list of repository-specific banned terms without custom explanation notes."
+        },
+        "allow-terms": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Terms explicitly exempted from loaded terms-files."
+        },
+        "terms": {
+          "type": "object",
+          "default": {},
+          "description": "Inline repository-specific banned terms mapped to optional free-form explanation or rewrite guidance (empty string omits note).",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "list-semicolons": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 2,
+          "description": "Maximum allowed Chinese semicolons per single Markdown list item."
+        }
+      }
+    },
+    "forbid-cjk-comments": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "paths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Relative path globs where CJK characters in code comments are forbidden; empty applies to all comment files."
+        }
+      }
+    },
+    "per-file-ignores": {
+      "type": "object",
+      "default": {},
+      "description": "Map of relative path glob patterns to arrays of rule IDs suppressed for matching files.",
+      "additionalProperties": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "string",
+          "enum": [
+            "zh-slash",
+            "banned-terms",
+            "list-semicolons",
+            "forbid-cjk-comments"
+          ]
+        }
+      }
+    }
+  }
+}

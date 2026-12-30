@@ -1,0 +1,13 @@
+#:schema https://mise.jdx.dev/schema/mise.json
+
+[settings]
+lockfile = true
+
+[tools]
+"aqua:rhysd/actionlint" = "1.7.12"
+just = "1.60.0"
+pinact = "5.0.2"
+prek = "0.6.2"
+rumdl = "0.4.4"
+tombi = "1.12.9"
+zizmor = "1.33.1"

@@ -1,0 +1,128 @@
+#:schema https://www.schemastore.org/prek.json
+
+default_install_hook_types = ["pre-commit", "pre-push"]
+default_stages = ["pre-commit"]
+
+[[repos]]
+repo = "builtin"
+hooks = [
+  { id = "check-added-large-files", args = ["--maxkb=1024"] },
+  { id = "check-case-conflict" },
+  { id = "check-json" },
+  { id = "check-merge-conflict" },
+  { id = "check-toml" },
+  { id = "check-yaml" },
+  { id = "detect-private-key" },
+  { id = "end-of-file-fixer" },
+  { id = "trailing-whitespace" },
+]
+
+[[repos]]
+repo = "local"
+
+[[repos.hooks]]
+id = "cargo-fmt"
+name = "Check Rust formatting"
+entry = "cargo fmt --check"
+language = "system"
+files = "\\.rs$"
+pass_filenames = false
+
+[[repos.hooks]]
+id = "cargo-clippy"
+name = "Lint Rust with clippy"
+entry = "cargo clippy --all-targets -- -D warnings"
+language = "system"
+files = "(^Cargo\\.(toml|lock)$|\\.rs$)"
+pass_filenames = false
+
+[[repos.hooks]]
+id = "tombi-lint"
+name = "Lint TOML files and schemas"
+entry = "mise exec -- tombi lint --error-on-warnings"
+language = "system"
+files = "\\.toml$"
+
+[[repos.hooks]]
+id = "tombi-format-check"
+name = "Check TOML formatting"
+entry = "mise exec -- tombi format --check"
+language = "system"
+files = "\\.toml$"
+
+[[repos.hooks]]
+id = "justfile-format-check"
+name = "Check justfile formatting"
+entry = "mise exec -- just --fmt --check --unstable"
+language = "system"
+files = "^justfile$"
+pass_filenames = false
+
+[[repos.hooks]]
+id = "rumdl-check"
+name = "Check Markdown files with rumdl"
+entry = "mise exec -- rumdl check --deny-config-warnings"
+language = "system"
+files = "\\.md$"
+
+[[repos.hooks]]
+id = "rumdl-config-all"
+name = "Check all Markdown files when .rumdl.toml changes"
+entry = "mise exec -- rumdl check --deny-config-warnings ."
+language = "system"
+files = "^\\.rumdl\\.toml$"
+pass_filenames = false
+
+[[repos.hooks]]
+id = "pinact-check"
+name = "Verify GitHub Actions are pinned to full commit SHAs"
+entry = "mise exec -- pinact run --fix=false --no-api"
+language = "system"
+files = "^\\.github/(workflows|actions)/.*\\.ya?ml$"
+
+[[repos.hooks]]
+id = "actionlint"
+name = "Lint GitHub Actions workflow syntax and expressions"
+entry = "mise exec -- actionlint"
+language = "system"
+files = "^\\.github/workflows/.*\\.ya?ml$"
+
+[[repos.hooks]]
+id = "zizmor"
+name = "Audit GitHub Actions workflows for security issues"
+entry = "mise exec -- zizmor --no-progress"
+language = "system"
+files = "^\\.github/(workflows|actions)/.*\\.ya?ml$"
+
+[[repos.hooks]]
+id = "sloplint-self-check"
+name = "Self-check docs, comments, and .sloplint.toml with sloplint"
+entry = "cargo run --quiet --locked -- check"
+language = "system"
+files = "(^\\.sloplint\\.toml$|^justfile$|\\.md$|\\.rs$|\\.toml$|\\.ya?ml$)"
+pass_filenames = false
+
+[[repos.hooks]]
+id = "sloplint-config-check"
+name = "Validate .sloplint.toml and referenced terms-files against schema and known keys"
+entry = "cargo run --quiet --locked -- config check --require-schema"
+language = "system"
+files = "(^\\.sloplint\\.toml$|^presets/.*\\.toml$|^schema/.*\\.json$)"
+pass_filenames = false
+
+[[repos.hooks]]
+id = "repo-invariants"
+name = "Verify module boundaries, schema sync, justfile rules, and doc links"
+entry = "cargo test --locked --test repo_invariants"
+language = "system"
+files = "(^src/.*\\.rs$|^schema/.*\\.json$|^justfile$|^AGENTS\\.md$|^README\\.md$)"
+pass_filenames = false
+
+[[repos.hooks]]
+id = "cargo-test"
+name = "Run test suite before push"
+entry = "cargo test --locked"
+language = "system"
+stages = ["pre-push"]
+always_run = true
+pass_filenames = false

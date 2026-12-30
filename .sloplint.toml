@@ -1,0 +1,28 @@
+#:schema ./schema/sloplint.schema.json
+
+include = []
+exclude = []
+skip-archived-decisions = true
+
+[rules]
+zh-slash = true
+zh-slash-mixed = true
+banned-terms = true
+list-semicolons = true
+forbid-cjk-comments = true
+
+[zh-slash]
+allow = []
+
+[banned-terms]
+terms-files = [
+  "presets/zh-mistranslation.toml",
+  "presets/zh-jargon.toml",
+]
+allow-terms = []
+
+[list-semicolons]
+max = 2
+
+[forbid-cjk-comments]
+paths = ["src/**", "tests/**"]
