@@ -26,6 +26,11 @@ hooks-run *args:
 pin-workflows *args:
     mise exec -- pinact run {{ args }}
 
+# 用 gh 触发远程 Release 工作流自动计算日期 tag 并发布
+[group('maintain')]
+release *args:
+    gh workflow run release.yml {{ args }}
+
 # 格式化整个仓库代码、配置与文档
 [group('format')]
 format: format-rust format-toml format-justfile format-md

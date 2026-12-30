@@ -6,11 +6,16 @@ on:
       - "[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]"
       - "[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].*"
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build artifacts without creating a Git tag or GitHub Release
+        type: boolean
+        default: false
 
 permissions: {}
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 jobs:
@@ -18,17 +23,47 @@ jobs:
     name: Resolve release tag
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
     steps:
       - id: resolve
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            tag="${GITHUB_REF_NAME}"
           else
-            echo "tag=$(date -u +%Y.%m.%d)" >> "$GITHUB_OUTPUT"
+            base="$(date -u +%Y.%m.%d)"
+            tags="$(gh api --paginate "repos/${REPO}/git/matching-refs/tags/${base}" --jq '.[].ref')"
+            tag="$(awk -v base="$base" '
+              {
+                sub(/^refs\/tags\//, "")
+                if ($0 == base) {
+                  has_base = 1
+                } else if (index($0, base ".") == 1) {
+                  suffix = substr($0, length(base) + 2)
+                  if (suffix ~ /^[0-9]+$/) {
+                    n = suffix + 0
+                    if (n > max) max = n
+                  }
+                }
+              }
+              END {
+                if (!has_base && max == 0) {
+                  print base
+                } else {
+                  print base "." (max + 1)
+                }
+              }
+            ' <<< "$tags")"
           fi
+          echo "Resolved release tag: ${tag}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build (${{ matrix.target }})
@@ -169,15 +204,16 @@ jobs:
             dist/SHA256SUMS.txt
             dist/sloplint.json
       - name: Create or update GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           TAG: ${{ needs.meta.outputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --repo "$REPO" --clobber
           else
-            gh release create "$TAG" dist/* --repo "$REPO" --generate-notes --title "$TAG"
+            gh release create "$TAG" dist/* --repo "$REPO" --target "$TARGET_SHA" --generate-notes --title "$TAG"
           fi

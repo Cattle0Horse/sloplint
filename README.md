@@ -74,3 +74,7 @@ allow-terms = ["示例放行词"]
   }
 }
 ```
+
+## 发布
+
+执行 `just release`（或 `gh workflow run release.yml`，支持 `-f dry_run=true` 仅演练构建不发版）或手动推送日期 tag 后，[release.yml](.github/workflows/release.yml) 会在双平台构建通过后按 UTC 日期自动创建 `YYYY.MM.DD` 或同日递增 `YYYY.MM.DD.N` tag，并发布 `x86_64-pc-windows-msvc`（`.zip`）、`x86_64-unknown-linux-musl`（`.tar.gz`）、`SHA256SUMS.txt` 与 Scoop 清单（`sloplint.json`）
