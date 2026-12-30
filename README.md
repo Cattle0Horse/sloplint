@@ -14,6 +14,45 @@ sloplint config <check|show> [PATH]     校验 .sloplint.toml 及引用词库文
 
 其中 `--staged` 直接读取 Git 暂存区索引对象而非工作区文件；在仓库任意子目录运行 `--changed`、`--staged`、`--base` 或 Hook 时均自动定位仓库根目录
 
+## 输出示例
+
+默认 `text` 格式：
+
+```text
+docs/guide.md:12:8 [zh-slash] 中文行文请用顿号、「与」或「或」替代「/」：构建/浏览器
+docs/guide.md:15:4 [banned-terms] 避免使用「最便宜层」：英文生译词，可改为「开销最小的层级」
+docs/guide.md:18:2 [banned-terms] 避免使用「演示站」
+docs/guide.md:21:14 [list-semicolons] 单条列表项包含 3 个中文分号（上限 2），建议按主题拆分为独立条目
+src/app.ts:4:4 [forbid-cjk-comments] 该路径下的源码注释禁止包含中文字符
+
+sloplint: found 5 issue(s) across 12 checked file(s)
+```
+
+`--format json`：
+
+```json
+{
+  "checkedFiles": 12,
+  "issueCount": 1,
+  "issues": [
+    {
+      "path": "docs/guide.md",
+      "line": 15,
+      "col": 4,
+      "rule": "banned-terms",
+      "message": "避免使用「最便宜层」：英文生译词，可改为「开销最小的层级」",
+      "snippet": "最便宜层"
+    }
+  ]
+}
+```
+
+`--format github`（用于 GitHub Actions 行内注解）：
+
+```text
+::error file=docs/guide.md,line=12,col=8,title=sloplint(zh-slash)::中文行文请用顿号、「与」或「或」替代「/」：构建/浏览器
+```
+
 ## 内置规则
 
 | 规则 ID | 默认状态 | 说明 |
@@ -45,7 +84,7 @@ allow-terms = ["示例放行词"]
 
 独立词库文件同样支持纯数组 `words = [...]`、附自定义说明的 `[terms]` 映射或两者混用
 
-### 配置加载优先级（与 `rumdl` 一致）
+### 配置加载优先级
 
 1. `--no-config`（或 `--isolated`）：忽略全部配置文件，仅用内置默认规则开关（零淘汰词）
 2. `--config <PATH>`：仅加载指定配置文件
@@ -74,7 +113,3 @@ allow-terms = ["示例放行词"]
   }
 }
 ```
-
-## 发布
-
-执行 `just release`（或 `gh workflow run release.yml`，支持 `-f dry_run=true` 仅演练构建不发版）或手动推送日期 tag 后，[release.yml](.github/workflows/release.yml) 会在双平台构建通过后按 UTC 日期自动创建 `YYYY.MM.DD` 或同日递增 `YYYY.MM.DD.N` tag，并发布 `x86_64-pc-windows-msvc`（`.zip`）、`x86_64-unknown-linux-musl`（`.tar.gz`）、`SHA256SUMS.txt` 与 Scoop 清单（`sloplint.json`）
