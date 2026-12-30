@@ -13,7 +13,10 @@ use crate::{
     lint::RuleId,
 };
 
-use super::args::{HookArgs, HookHost};
+use super::{
+    args::{HookArgs, HookHost},
+    runner::{EXIT_ERROR, EXIT_OK},
+};
 
 const MAX_REPORTED_DIAGNOSTICS: usize = 20;
 const MAX_HOOK_STDIN_BYTES: u64 = 4 * 1024 * 1024;
@@ -22,35 +25,50 @@ pub(super) fn run_hook<R: Read, W: Write, E: Write>(
     args: &HookArgs,
     default_cwd: &Path,
     stdin: R,
+    stdin_is_terminal: bool,
     mut stdout: W,
     mut stderr: E,
 ) -> u8 {
     match args.host {
         HookHost::Antigravity => {
-            let mut raw_bytes = Vec::new();
-            if let Err(err) = stdin
-                .take(MAX_HOOK_STDIN_BYTES + 1)
-                .read_to_end(&mut raw_bytes)
-            {
-                let _ = writeln!(stderr, "sloplint hook: failed to read stdin: {err}");
-                return emit_empty(&mut stdout);
-            }
-            if raw_bytes.len() as u64 > MAX_HOOK_STDIN_BYTES {
-                let _ = writeln!(stderr, "sloplint hook: stdin payload exceeds 4 MiB limit");
-                return emit_empty(&mut stdout);
-            }
-            let Ok(raw) = String::from_utf8(raw_bytes) else {
-                let _ = writeln!(stderr, "sloplint hook: stdin payload is not valid UTF-8");
-                return emit_empty(&mut stdout);
+            let response = if args.dry_run && !args.stdin {
+                // Dry-run defaults to a synthetic local Stop event without reading stdin so
+                // neither interactive terminals nor non-interactive shells with an open stdin
+                // pipe hang waiting for EOF; pass `--stdin` to dry-run a custom payload.
+                evaluate_antigravity_stop(default_cwd, true, &mut stderr)
+            } else if !args.stdin && stdin_is_terminal {
+                let _ = writeln!(
+                    stderr,
+                    "error: `sloplint hook antigravity` expects Stop event JSON on stdin; pipe JSON via stdin, or run `sloplint hook antigravity --dry-run` to test locally"
+                );
+                return EXIT_ERROR;
+            } else {
+                let mut raw_bytes = Vec::new();
+                if let Err(err) = stdin
+                    .take(MAX_HOOK_STDIN_BYTES + 1)
+                    .read_to_end(&mut raw_bytes)
+                {
+                    let _ = writeln!(stderr, "sloplint hook: failed to read stdin: {err}");
+                    return emit_empty(&mut stdout);
+                }
+                if raw_bytes.len() as u64 > MAX_HOOK_STDIN_BYTES {
+                    let _ = writeln!(stderr, "sloplint hook: stdin payload exceeds 4 MiB limit");
+                    return emit_empty(&mut stdout);
+                }
+                let Ok(raw) = String::from_utf8(raw_bytes) else {
+                    let _ = writeln!(stderr, "sloplint hook: stdin payload is not valid UTF-8");
+                    return emit_empty(&mut stdout);
+                };
+
+                handle_antigravity_stop(&raw, default_cwd, args.dry_run, &mut stderr)
             };
 
-            let response = handle_antigravity_stop(&raw, default_cwd, args.dry_run, &mut stderr);
             if args.dry_run {
                 let _ = write!(stdout, "{}", response.to_pretty_string());
             } else {
                 let _ = writeln!(stdout, "{}", response.to_compact_string());
             }
-            0
+            EXIT_OK
         }
     }
 }
@@ -118,7 +136,11 @@ fn handle_antigravity_stop<E: Write>(
         })
         .unwrap_or_else(|| default_cwd.to_path_buf());
 
-    let loaded = match load_config(&cwd, None, false) {
+    evaluate_antigravity_stop(&cwd, dry_run, stderr)
+}
+
+fn evaluate_antigravity_stop<E: Write>(cwd: &Path, dry_run: bool, stderr: &mut E) -> JsonValue {
+    let loaded = match load_config(cwd, None, false) {
         Ok(cfg) => cfg,
         Err(err) => {
             let _ = writeln!(stderr, "sloplint hook: failed to load config: {err}");
@@ -126,7 +148,7 @@ fn handle_antigravity_stop<E: Write>(
         }
     };
 
-    let git_files = match collect_git_files(&cwd, &GitScope::Changed) {
+    let git_files = match collect_git_files(cwd, &GitScope::Changed) {
         Ok(files) => files,
         Err(err) => {
             if dry_run {
@@ -150,7 +172,7 @@ fn handle_antigravity_stop<E: Write>(
     }
 
     let discovery = match filter_git_paths(
-        &cwd,
+        cwd,
         &loaded.project_root,
         &git_files,
         &loaded.config.include,
@@ -176,7 +198,7 @@ fn handle_antigravity_stop<E: Write>(
     }
 
     let outcome = match lint_file_batch(
-        &cwd,
+        cwd,
         &loaded.project_root,
         &discovery.targets,
         &loaded.config,
@@ -230,7 +252,9 @@ fn handle_antigravity_stop<E: Write>(
         .map(|d| d.diagnostic.rule)
         .collect();
     for rule in triggered_rules {
-        lines.push(rule.false_positive_hint().to_string());
+        if let Some(hint) = loaded.config.effective_hint(rule) {
+            lines.push(hint.to_string());
+        }
     }
 
     JsonValue::Object(vec![

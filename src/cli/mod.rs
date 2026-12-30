@@ -5,7 +5,7 @@ mod hook;
 mod init;
 mod runner;
 
-use std::io;
+use std::io::{self, IsTerminal};
 
 pub use init::STARTER_CONFIG;
 pub use runner::{EXIT_ERROR, EXIT_OK, EXIT_VIOLATIONS, run};
@@ -19,10 +19,13 @@ pub fn run_main() -> u8 {
             return EXIT_ERROR;
         }
     };
+    let stdin = io::stdin();
+    let stdin_is_terminal = stdin.is_terminal();
     run(
         std::env::args_os(),
         &cwd,
-        io::stdin().lock(),
+        stdin.lock(),
+        stdin_is_terminal,
         io::stdout().lock(),
         io::stderr().lock(),
     )

@@ -45,6 +45,8 @@ words = []
 allow-terms = []
 # Safe superstring phrases exempted when they cover a banned term match
 allow-phrases = []
+# Optional custom false-positive hint (omit for built-in default, \"\" to disable)
+# hint = \"\"
 
 [banned-terms.terms]
 # Banned terms with optional explanation or rewrite guidance: \"term\" = \"note\" (or \"\")

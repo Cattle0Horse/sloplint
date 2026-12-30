@@ -6,7 +6,7 @@
 
 ```text
 sloplint check [OPTIONS] [PATHS...]     检查全仓、指定文件或目录（支持 --changed / --staged / --base / --stdin / --format）
-sloplint hook antigravity [--dry-run]   处理 Antigravity Stop 事件（仅扫当前 Git 变更，带 continuationActive 防循环保护）
+sloplint hook antigravity [--dry-run]   处理 Antigravity Stop 事件（--dry-run 直接试跑当前目录，不等待 stdin；自定义事件 JSON 可加 --stdin）
 sloplint init [--force] [--hook HOST]   生成初始 .sloplint.toml，可选合并 .agents/hooks.json
 sloplint rules [RULE_ID]                列出内置规则，或查看单条规则示例与配置键
 sloplint config <check|show> [PATH]     校验 .sloplint.toml 及引用词库文件，或打印生效配置
@@ -89,6 +89,7 @@ terms-files = ["./terms/zh-style.toml"]
 words = ["本仓额外纯词"]
 allow-terms = ["示例放行词"]
 allow-phrases = ["道路护栏"]
+hint = "若为合法词组请补入 terms/zh-style.toml 的 allow-phrases"
 
 [banned-terms.terms]
 "旧定位词" = "项目已调整定位，删去旧称谓"
@@ -97,6 +98,8 @@ allow-phrases = ["道路护栏"]
 [per-file-ignores]
 "docs/legacy/**" = ["zh-slash", "list-semicolons"]
 ```
+
+各规则分组（`[zh-slash]`、`[banned-terms]`、`[list-semicolons]`、`[forbid-cjk-comments]`）均支持可选 `hint` 覆盖默认误报提示；省略使用内置提示，设为空串 `""` 关闭该规则提示
 
 ### 配置加载优先级
 

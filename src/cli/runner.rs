@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::{
-    config::{DEFAULT_CONFIG_FILE, find_project_config_upward, load_config},
+    config::{Config, DEFAULT_CONFIG_FILE, find_project_config_upward, load_config},
     files::{
         BatchOutcome, FileDiagnostic, MAX_FILE_BYTES, PerFileRuleMatchers, canonicalize_dir,
         canonicalize_parent, classify_path, clean_lexical_path, collect_git_files, collect_targets,
@@ -28,7 +28,14 @@ pub const EXIT_OK: u8 = 0;
 pub const EXIT_VIOLATIONS: u8 = 1;
 pub const EXIT_ERROR: u8 = 2;
 
-pub fn run<I, R, W, E>(args: I, cwd: &Path, stdin: R, mut stdout: W, mut stderr: E) -> u8
+pub fn run<I, R, W, E>(
+    args: I,
+    cwd: &Path,
+    stdin: R,
+    stdin_is_terminal: bool,
+    mut stdout: W,
+    mut stderr: E,
+) -> u8
 where
     I: IntoIterator<Item = OsString>,
     R: Read,
@@ -54,7 +61,9 @@ where
             EXIT_OK
         }
         ParsedAction::Check(check_args) => run_check(&check_args, cwd, stdin, stdout, stderr),
-        ParsedAction::Hook(hook_args) => run_hook(&hook_args, cwd, stdin, stdout, stderr),
+        ParsedAction::Hook(hook_args) => {
+            run_hook(&hook_args, cwd, stdin, stdin_is_terminal, stdout, stderr)
+        }
         ParsedAction::Init(init_args) => match run_init(&init_args, cwd, stdout, stderr) {
             Ok(()) => EXIT_OK,
             Err(code) => code,
@@ -204,7 +213,13 @@ fn run_check<R: Read, W: Write, E: Write>(
         }
     };
 
-    emit_diagnostics(&outcome, skipped_by_filters, args.format, &mut stdout);
+    emit_diagnostics(
+        &outcome,
+        skipped_by_filters,
+        args.format,
+        &loaded.config,
+        &mut stdout,
+    );
     if outcome.diagnostics.is_empty() {
         EXIT_OK
     } else {
@@ -216,6 +231,7 @@ fn emit_diagnostics<W: Write>(
     outcome: &BatchOutcome,
     skipped_by_filters: usize,
     format: OutputFormat,
+    config: &Config,
     stdout: &mut W,
 ) {
     match format {
@@ -257,7 +273,9 @@ fn emit_diagnostics<W: Write>(
                     .map(|d| d.diagnostic.rule)
                     .collect();
                 for rule in triggered_rules {
-                    let _ = writeln!(stdout, "hint: {}", rule.false_positive_hint());
+                    if let Some(hint) = config.effective_hint(rule) {
+                        let _ = writeln!(stdout, "hint: {hint}");
+                    }
                 }
             }
         }
@@ -423,19 +441,8 @@ fn run_config<W: Write, E: Write>(
                 Some(path) => normalize_display_path(cwd, path),
                 None => "(built-in defaults)".to_string(),
             };
-            let targets = collect_targets(
-                cwd,
-                &loaded.project_root,
-                &[],
-                &loaded.config.include,
-                &loaded.config.exclude,
-                false,
-            )
-            .map(|d| d.targets.len())
-            .unwrap_or(0);
             let cfg = &loaded.config;
             let _ = writeln!(stdout, "config source:           {source}");
-            let _ = writeln!(stdout, "matched workspace files: {targets}");
             let _ = writeln!(stdout, "include:                 {:?}", cfg.include);
             let _ = writeln!(stdout, "exclude:                 {:?}", cfg.exclude);
             let _ = writeln!(

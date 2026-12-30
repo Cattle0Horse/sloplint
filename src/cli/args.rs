@@ -67,7 +67,8 @@ USAGE:
     sloplint hook antigravity [OPTIONS]
 
 OPTIONS:
-    --dry-run    Print hook debug trace to stderr and pretty-print JSON response to stdout
+    --dry-run    Simulate a Stop event for the current directory without reading stdin (pretty-print JSON, trace to stderr)
+    --stdin      Read Stop event JSON from stdin (default without --dry-run; combine with --dry-run to test custom payloads)
     -h, --help   Print help
 ";
 
@@ -133,6 +134,7 @@ pub(super) enum HookHost {
 pub(super) struct HookArgs {
     pub(super) host: HookHost,
     pub(super) dry_run: bool,
+    pub(super) stdin: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -285,11 +287,13 @@ fn parse_check_args(parser: &mut lexopt::Parser) -> Result<ParsedAction, String>
 fn parse_hook_args(parser: &mut lexopt::Parser) -> Result<ParsedAction, String> {
     let mut host = None;
     let mut dry_run = false;
+    let mut stdin = false;
 
     while let Some(arg) = parser.next().map_err(|err| err.to_string())? {
         match arg {
             Short('h') | Long("help") => return Ok(ParsedAction::Help(HOOK_HELP_TEXT)),
             Long("dry-run") => dry_run = true,
+            Long("stdin") => stdin = true,
             Value(val) if host.is_none() => {
                 host = Some(parse_hook_host(&val.to_string_lossy())?);
             }
@@ -300,7 +304,11 @@ fn parse_hook_args(parser: &mut lexopt::Parser) -> Result<ParsedAction, String> 
     let Some(host) = host else {
         return Err("missing hook host (expected `antigravity`)".to_string());
     };
-    Ok(ParsedAction::Hook(HookArgs { host, dry_run }))
+    Ok(ParsedAction::Hook(HookArgs {
+        host,
+        dry_run,
+        stdin,
+    }))
 }
 
 fn parse_init_args(parser: &mut lexopt::Parser) -> Result<ParsedAction, String> {

@@ -104,7 +104,12 @@ const RULES_CATALOG: &[RuleInfo] = &[
         example_bad: "构建/浏览器隔离；隐含约束 / 不变量；Markdown/MDX/旁注",
         example_good: "构建与浏览器端隔离；隐含约束或不变量；Markdown、MDX 与旁注",
         ignore_hint: "Markdown: <!-- sloplint-disable-line zh-slash --> | 注释: sloplint-ignore[zh-slash]",
-        config_keys: &["rules.zh-slash", "rules.zh-slash-mixed", "zh-slash.allow"],
+        config_keys: &[
+            "rules.zh-slash",
+            "rules.zh-slash-mixed",
+            "zh-slash.allow",
+            "zh-slash.hint",
+        ],
     },
     RuleInfo {
         id: RuleId::BannedTerms,
@@ -119,6 +124,7 @@ const RULES_CATALOG: &[RuleInfo] = &[
             "banned-terms.words",
             "banned-terms.allow-terms",
             "banned-terms.allow-phrases",
+            "banned-terms.hint",
             "banned-terms.terms",
         ],
     },
@@ -129,7 +135,11 @@ const RULES_CATALOG: &[RuleInfo] = &[
         example_bad: "- 规则：A；B；C；D",
         example_good: "按主题拆分为多个短列表项或两层子列表",
         ignore_hint: "Markdown: <!-- sloplint-disable-line list-semicolons -->",
-        config_keys: &["rules.list-semicolons", "list-semicolons.max"],
+        config_keys: &[
+            "rules.list-semicolons",
+            "list-semicolons.max",
+            "list-semicolons.hint",
+        ],
     },
     RuleInfo {
         id: RuleId::ForbidCjkComments,
@@ -138,7 +148,11 @@ const RULES_CATALOG: &[RuleInfo] = &[
         example_bad: "// 在 src/ 中混入中文注释",
         example_good: "// Keep source comments in English inside configured paths",
         ignore_hint: "注释: sloplint-ignore[forbid-cjk-comments]",
-        config_keys: &["rules.forbid-cjk-comments", "forbid-cjk-comments.paths"],
+        config_keys: &[
+            "rules.forbid-cjk-comments",
+            "forbid-cjk-comments.paths",
+            "forbid-cjk-comments.hint",
+        ],
     },
 ];
 

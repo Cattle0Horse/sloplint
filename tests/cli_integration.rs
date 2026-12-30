@@ -1,7 +1,7 @@
 use std::{
     ffi::OsString,
     fs,
-    io::Cursor,
+    io::{self, Cursor, Read},
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
@@ -62,6 +62,14 @@ impl Drop for TempDir {
     }
 }
 
+struct PanicOnRead;
+
+impl Read for PanicOnRead {
+    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        panic!("command unexpectedly attempted to read from stdin");
+    }
+}
+
 fn invoke(cwd: &Path, args: &[&str], stdin: &str) -> (u8, String, String) {
     let mut os_args = vec![OsString::from("sloplint")];
     os_args.extend(args.iter().map(OsString::from));
@@ -71,6 +79,31 @@ fn invoke(cwd: &Path, args: &[&str], stdin: &str) -> (u8, String, String) {
         os_args,
         cwd,
         Cursor::new(stdin.as_bytes()),
+        false,
+        &mut stdout,
+        &mut stderr,
+    );
+    (
+        code,
+        String::from_utf8(stdout).expect("utf8 stdout"),
+        String::from_utf8(stderr).expect("utf8 stderr"),
+    )
+}
+
+fn invoke_no_stdin_read(
+    cwd: &Path,
+    args: &[&str],
+    stdin_is_terminal: bool,
+) -> (u8, String, String) {
+    let mut os_args = vec![OsString::from("sloplint")];
+    os_args.extend(args.iter().map(OsString::from));
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run(
+        os_args,
+        cwd,
+        PanicOnRead,
+        stdin_is_terminal,
         &mut stdout,
         &mut stderr,
     );
@@ -237,13 +270,13 @@ fn antigravity_stop_hook_respects_loop_guards_relative_cwd_and_dry_run() {
     assert_eq!(code, EXIT_OK);
     assert_eq!(stdout.trim(), "{}");
 
-    // Modified file in subdir with relative `cwd` + `--dry-run`.
+    // Modified file in subdir with relative `cwd` + `--dry-run --stdin`.
     dir.write("docs/new.md", "# 指南\n\n避免写落点。\n");
     let sub_payload =
         r#"{"cwd":"docs","terminationReason":"NO_TOOL_CALL","continuationActive":false}"#;
     let (code, stdout, stderr) = invoke(
         &dir.path,
-        &["hook", "antigravity", "--dry-run"],
+        &["hook", "antigravity", "--dry-run", "--stdin"],
         sub_payload,
     );
     assert_eq!(code, EXIT_OK);
@@ -251,6 +284,24 @@ fn antigravity_stop_hook_respects_loop_guards_relative_cwd_and_dry_run() {
     assert!(stdout.contains("new.md:3"), "{stdout}");
     assert!(stdout.contains("banned-terms.allow-phrases"), "{stdout}");
     assert!(stderr.contains("dry-run"), "{stderr}");
+
+    // Bare `--dry-run` (without `--stdin`) must NEVER read stdin — neither in a TTY nor in
+    // a non-interactive shell with an open stdin pipe.
+    for is_tty in [false, true] {
+        let (code, stdout, stderr) =
+            invoke_no_stdin_read(&dir.path, &["hook", "antigravity", "--dry-run"], is_tty);
+        assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+        assert!(stdout.contains("\"decision\": \"continue\""), "{stdout}");
+        assert!(stdout.contains("docs/new.md:3"), "{stdout}");
+        assert!(stderr.contains("dry-run"), "{stderr}");
+    }
+
+    // Running `hook antigravity` (without `--dry-run`) directly in an interactive terminal
+    // must fail fast instead of blocking forever waiting for EOF on stdin.
+    let (code, stdout, stderr) = invoke_no_stdin_read(&dir.path, &["hook", "antigravity"], true);
+    assert_eq!(code, EXIT_ERROR);
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("--dry-run"), "{stderr}");
 
     // Loop protection: continuationActive = true must always allow stop (`{}`).
     let loop_payload =
@@ -425,4 +476,59 @@ fn user_fallback_config_applies_only_when_project_config_is_absent() {
         .output()
         .expect("run sloplint");
     assert_eq!(out.status.code(), Some(i32::from(EXIT_OK)));
+}
+
+#[test]
+fn custom_per_rule_hints_override_or_disable_default_hints_in_check_and_hook() {
+    let dir = TempDir::new("custom-hints");
+    dir.git(&["init"]);
+    dir.git(&["config", "user.name", "Test"]);
+    dir.git(&["config", "user.email", "test@example.com"]);
+
+    dir.write(
+        ".sloplint.toml",
+        "[zh-slash]\nhint = \"\"\n\n[banned-terms]\nhint = \"误报请补充到 dotfiles/sloplint/terms.toml\"\n\n[banned-terms.terms]\n\"落点\" = \"归属位置\"\n",
+    );
+    dir.git(&["add", ".sloplint.toml"]);
+    dir.git(&["commit", "-m", "init"]);
+
+    dir.write("doc.md", "检查构建/浏览器和落点。\n");
+
+    // `check` prints custom banned-terms hint and suppresses empty zh-slash hint.
+    let (code, stdout, _) = invoke(&dir.path, &["check", "doc.md"], "");
+    assert_eq!(code, EXIT_VIOLATIONS, "{stdout}");
+    assert!(
+        stdout.contains("hint: 误报请补充到 dotfiles/sloplint/terms.toml"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("zh-slash.allow"), "{stdout}");
+    assert!(!stdout.contains("banned-terms.allow-phrases"), "{stdout}");
+
+    // `hook antigravity` uses the same custom hint and suppresses empty zh-slash hint.
+    let payload = r#"{"cwd":".","terminationReason":"NO_TOOL_CALL","continuationActive":false}"#;
+    let (code, stdout, _) = invoke(&dir.path, &["hook", "antigravity"], payload);
+    assert_eq!(code, EXIT_OK);
+    assert!(
+        stdout.contains("误报请补充到 dotfiles/sloplint/terms.toml"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("zh-slash.allow"), "{stdout}");
+}
+
+#[test]
+fn config_show_displays_effective_settings_without_reading_stdin_or_scanning_workspace() {
+    let dir = TempDir::new("config-show");
+    dir.write(
+        ".sloplint.toml",
+        "exclude = [\"vendor/**\"]\n\n[banned-terms.terms]\n\"落点\" = \"归属位置\"\n",
+    );
+    dir.write("docs/guide.md", "# 指南\n");
+
+    let (code, stdout, stderr) = invoke_no_stdin_read(&dir.path, &["config", "show"], true);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert!(stdout.contains("config source:"), "{stdout}");
+    assert!(stdout.contains(".sloplint.toml"), "{stdout}");
+    assert!(stdout.contains("vendor/**"), "{stdout}");
+    assert!(stdout.contains("active=1"), "{stdout}");
+    assert!(!stdout.contains("matched workspace files"), "{stdout}");
 }

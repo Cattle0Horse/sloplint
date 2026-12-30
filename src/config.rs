@@ -12,7 +12,7 @@ use crate::lint::{
     BannedTerm, LintOptions, RuleId, parse_terms_dictionary,
     terms::{
         array_is_closed, parse_string_array, parse_term_assignment, parse_toml_key,
-        strip_toml_comment,
+        parse_toml_string, strip_toml_comment,
     },
 };
 
@@ -60,7 +60,7 @@ pub const SCHEMA_SECTION_KEYS: &[(&str, &[&str])] = &[
             "forbid-cjk-comments",
         ],
     ),
-    ("zh-slash", &["allow"]),
+    ("zh-slash", &["allow", "hint"]),
     (
         "banned-terms",
         &[
@@ -68,11 +68,12 @@ pub const SCHEMA_SECTION_KEYS: &[(&str, &[&str])] = &[
             "words",
             "allow-terms",
             "allow-phrases",
+            "hint",
             "terms",
         ],
     ),
-    ("list-semicolons", &["max"]),
-    ("forbid-cjk-comments", &["paths"]),
+    ("list-semicolons", &["max", "hint"]),
+    ("forbid-cjk-comments", &["paths", "hint"]),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +106,7 @@ pub struct RulesConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ZhSlashConfig {
     pub allow: Vec<String>,
+    pub hint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -113,17 +115,20 @@ pub struct BannedTermsConfig {
     pub words: Vec<String>,
     pub allow_terms: Vec<String>,
     pub allow_phrases: Vec<String>,
+    pub hint: Option<String>,
     pub terms: Vec<BannedTerm>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListSemicolonsConfig {
     pub max: usize,
+    pub hint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ForbidCjkCommentsConfig {
     pub paths: Vec<String>,
+    pub hint: Option<String>,
 }
 
 impl Default for Config {
@@ -141,7 +146,7 @@ impl Default for Config {
             },
             zh_slash: ZhSlashConfig::default(),
             banned_terms: BannedTermsConfig::default(),
-            list_semicolons: ListSemicolonsConfig { max: 2 },
+            list_semicolons: ListSemicolonsConfig { max: 2, hint: None },
             forbid_cjk_comments: ForbidCjkCommentsConfig::default(),
             per_file_ignores: Vec::new(),
             resolved_banned_terms: Vec::new(),
@@ -163,6 +168,24 @@ impl Config {
             list_semicolons_max: self.list_semicolons.max,
             forbid_cjk_comments: forbid_cjk_for_file,
             skip_archived_decisions: self.skip_archived_decisions,
+        }
+    }
+
+    /// Returns the effective false-positive hint for `rule`:
+    /// custom non-empty override when configured, `None` when explicitly set to `""`,
+    /// or the built-in default hint when omitted.
+    #[must_use]
+    pub fn effective_hint(&self, rule: RuleId) -> Option<&str> {
+        let configured = match rule {
+            RuleId::ZhSlash => self.zh_slash.hint.as_deref(),
+            RuleId::BannedTerms => self.banned_terms.hint.as_deref(),
+            RuleId::ListSemicolons => self.list_semicolons.hint.as_deref(),
+            RuleId::ForbidCjkComments => self.forbid_cjk_comments.hint.as_deref(),
+        };
+        match configured {
+            Some(raw) if raw.trim().is_empty() => None,
+            Some(custom) => Some(custom),
+            None => Some(rule.false_positive_hint()),
         }
     }
 
@@ -534,6 +557,7 @@ fn validate_glob_slice(cwd: &Path, field: &str, list: &[String]) -> Result<(), S
 enum TomlValue {
     Bool(bool),
     Int(usize),
+    Str(String),
     StringArray(Vec<String>),
 }
 
@@ -715,6 +739,10 @@ fn apply_setting(
             "line {line_no}: `{full_key}` must be a non-negative integer"
         )),
     };
+    let expect_string = |v: TomlValue| match v {
+        TomlValue::Str(s) => Ok(s),
+        _ => Err(format!("line {line_no}: `{full_key}` must be a string")),
+    };
     let expect_array = |v: TomlValue| match v {
         TomlValue::StringArray(arr) => Ok(arr),
         _ => Err(format!(
@@ -743,6 +771,7 @@ fn apply_setting(
             config.rules.forbid_cjk_comments = expect_bool(value)?;
         }
         ("zh-slash", "allow") => config.zh_slash.allow = expect_non_empty_array(value)?,
+        ("zh-slash", "hint") => config.zh_slash.hint = Some(expect_string(value)?),
         ("banned-terms", "terms-files") => {
             config.banned_terms.terms_files = expect_non_empty_array(value)?;
         }
@@ -753,9 +782,14 @@ fn apply_setting(
         ("banned-terms", "allow-phrases") => {
             config.banned_terms.allow_phrases = expect_non_empty_array(value)?;
         }
+        ("banned-terms", "hint") => config.banned_terms.hint = Some(expect_string(value)?),
         ("list-semicolons", "max") => config.list_semicolons.max = expect_int(value)?,
+        ("list-semicolons", "hint") => config.list_semicolons.hint = Some(expect_string(value)?),
         ("forbid-cjk-comments", "paths") => {
             config.forbid_cjk_comments.paths = expect_array(value)?;
+        }
+        ("forbid-cjk-comments", "hint") => {
+            config.forbid_cjk_comments.hint = Some(expect_string(value)?);
         }
         _ => {
             let candidates: &[&str] = if section.is_empty() {
@@ -781,6 +815,16 @@ fn parse_toml_value(raw: &str, line_no: usize) -> Result<TomlValue, String> {
     }
     if raw == "false" {
         return Ok(TomlValue::Bool(false));
+    }
+    if raw.starts_with('"') || raw.starts_with('\'') {
+        let (parsed, trailing) = parse_toml_string(raw, line_no)?;
+        if !trailing.trim().is_empty() {
+            return Err(format!(
+                "line {line_no}: unexpected trailing content `{}`",
+                trailing.trim()
+            ));
+        }
+        return Ok(TomlValue::Str(parsed));
     }
     if raw.starts_with('[') {
         if !raw.ends_with(']') {
@@ -853,6 +897,7 @@ forbid-cjk-comments = true
 terms-files = ["./terms/a.toml", "./terms/b.toml"]
 allow-terms = ["秒级"]
 allow-phrases = ["悬浮卡片"]
+hint = "误报请补入 dotfiles 词库"
 
 [banned-terms.terms]
 "演示站" = "个人博客"
@@ -860,6 +905,7 @@ allow-phrases = ["悬浮卡片"]
 
 [list-semicolons]
 max = 3
+hint = ""
 
 [forbid-cjk-comments]
 paths = ["src/**"]
@@ -878,6 +924,12 @@ paths = ["src/**"]
         );
         assert_eq!(cfg.banned_terms.allow_terms, vec!["秒级"]);
         assert_eq!(cfg.banned_terms.allow_phrases, vec!["悬浮卡片"]);
+        assert_eq!(
+            cfg.effective_hint(RuleId::BannedTerms),
+            Some("误报请补入 dotfiles 词库")
+        );
+        assert_eq!(cfg.effective_hint(RuleId::ListSemicolons), None);
+        assert!(cfg.effective_hint(RuleId::ZhSlash).is_some());
         assert_eq!(
             cfg.banned_terms.terms,
             vec![
@@ -907,6 +959,7 @@ paths = ["src/**"]
         assert!(parse_config_str("[rules]\nzh-slash = true\n[rules]\n").is_err());
         assert!(parse_config_str("[rules]\nzh-slash = true\nzh-slash = false\n").is_err());
         assert!(parse_config_str("[banned-terms]\nwords = [\"\"]\n").is_err());
+        assert!(parse_config_str("[banned-terms]\nhint = true\n").is_err());
         assert!(parse_config_str("[list-semicolons]\nmax = true\n").is_err());
     }
 }
