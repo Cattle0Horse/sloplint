@@ -102,6 +102,43 @@ pub(crate) fn classify_path(path: &Path) -> Option<FileKind> {
     }
 }
 
+/// Canonicalizes an existing directory path and strips Windows `\\?\` verbatim prefixes
+/// so 8.3 short names (`RUNNER~1` vs `runneradmin`) and macOS `/var` -> `/private/var`
+/// symlinks compare identically against `git rev-parse --show-toplevel`.
+pub(crate) fn canonicalize_dir(path: &Path) -> PathBuf {
+    match fs::canonicalize(path) {
+        Ok(canon) => clean_lexical_path(strip_windows_verbatim_prefix(canon)),
+        Err(_) => clean_lexical_path(path.to_path_buf()),
+    }
+}
+
+/// Canonicalizes the parent directory of an arbitrary path while keeping the leaf filename
+/// intact so file symlinks are never dereferenced.
+pub(crate) fn canonicalize_parent(path: &Path) -> PathBuf {
+    let cleaned = clean_lexical_path(path.to_path_buf());
+    if let (Some(parent), Some(name)) = (cleaned.parent(), cleaned.file_name())
+        && !parent.as_os_str().is_empty()
+    {
+        return canonicalize_dir(parent).join(name);
+    }
+    cleaned
+}
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
 /// Strips `base` from `path`, falling back to case-insensitive Windows drive/prefix matching
 /// so `C:\repo` and `c:/repo` normalize consistently.
 pub(crate) fn strip_prefix_aware(base: &Path, path: &Path) -> Option<PathBuf> {
@@ -175,14 +212,15 @@ impl PathMatcher {
         include_globs: &[String],
         exclude_globs: &[String],
     ) -> io::Result<Self> {
+        let canon_root = canonicalize_dir(glob_root);
         let includes = if include_globs.is_empty() {
             None
         } else {
-            Some(build_positive_overrides(glob_root, include_globs)?)
+            Some(build_positive_overrides(&canon_root, include_globs)?)
         };
-        let excludes = build_exclude_overrides(glob_root, exclude_globs)?;
+        let excludes = build_exclude_overrides(&canon_root, exclude_globs)?;
         Ok(Self {
-            glob_root: clean_lexical_path(glob_root.to_path_buf()),
+            glob_root: canon_root,
             includes,
             excludes,
         })
@@ -292,7 +330,7 @@ pub(crate) fn collect_targets(
     excludes: &[String],
     no_ignore: bool,
 ) -> io::Result<DiscoveryResult> {
-    let clean_cwd = clean_lexical_path(cwd.to_path_buf());
+    let clean_cwd = canonicalize_dir(cwd);
     let matcher = PathMatcher::new(glob_root, includes, if no_ignore { &[] } else { excludes })?;
     let mut collected: BTreeMap<PathBuf, LintTarget> = BTreeMap::new();
     let mut skipped_by_filters = 0usize;
@@ -312,18 +350,19 @@ pub(crate) fn collect_targets(
     }
 
     for raw in raw_paths {
-        let full = clean_lexical_path(if raw.is_absolute() {
+        let joined = if raw.is_absolute() {
             raw.clone()
         } else {
             clean_cwd.join(raw)
-        });
-        let meta = fs::metadata(&full).map_err(|err| {
+        };
+        let meta = fs::metadata(&joined).map_err(|err| {
             io::Error::new(
                 err.kind(),
                 format!("failed to read path `{}`: {err}", raw.display()),
             )
         })?;
         if meta.is_dir() {
+            let full = canonicalize_dir(&joined);
             collect_directory(
                 &full,
                 &matcher,
@@ -331,21 +370,22 @@ pub(crate) fn collect_targets(
                 &mut collected,
                 &mut skipped_by_filters,
             )?;
-        } else if meta.is_file()
-            && let Some(kind) = classify_path(&full)
-        {
-            if no_ignore || !matcher.is_excluded(&full, false) {
-                collected
-                    .entry(full.clone())
-                    .and_modify(|existing| existing.is_explicit_file = true)
-                    .or_insert(LintTarget {
-                        path: full,
-                        kind,
-                        is_explicit_file: true,
-                        source: TargetSource::File,
-                    });
-            } else {
-                skipped_by_filters += 1;
+        } else if meta.is_file() {
+            let full = canonicalize_parent(&joined);
+            if let Some(kind) = classify_path(&full) {
+                if no_ignore || !matcher.is_excluded(&full, false) {
+                    collected
+                        .entry(full.clone())
+                        .and_modify(|existing| existing.is_explicit_file = true)
+                        .or_insert(LintTarget {
+                            path: full,
+                            kind,
+                            is_explicit_file: true,
+                            source: TargetSource::File,
+                        });
+                } else {
+                    skipped_by_filters += 1;
+                }
             }
         }
     }
@@ -368,8 +408,8 @@ pub(crate) fn filter_git_paths(
     excludes: &[String],
     no_ignore: bool,
 ) -> io::Result<DiscoveryResult> {
-    let clean_cwd = clean_lexical_path(cwd.to_path_buf());
-    let clean_repo = clean_lexical_path(git_files.repo_root.clone());
+    let clean_cwd = canonicalize_dir(cwd);
+    let clean_repo = canonicalize_dir(&git_files.repo_root);
     let matcher = PathMatcher::new(glob_root, includes, if no_ignore { &[] } else { excludes })?;
     let mut collected: BTreeMap<PathBuf, LintTarget> = BTreeMap::new();
     let mut skipped_by_filters = 0usize;
@@ -517,4 +557,21 @@ pub(crate) fn clean_lexical_path(path: PathBuf) -> PathBuf {
         cleaned.push(comp.as_os_str());
     }
     cleaned
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_windows_verbatim_drive_and_unc_prefixes() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\runneradmin\Temp")),
+            PathBuf::from(r"C:\Users\runneradmin\Temp")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\repo")),
+            PathBuf::from(r"\\server\share\repo")
+        );
+    }
 }

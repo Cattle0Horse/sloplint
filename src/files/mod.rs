@@ -18,8 +18,9 @@ use crate::{
 };
 
 pub(crate) use discovery::{
-    LintTarget, TargetSource, build_positive_overrides, classify_path, clean_lexical_path,
-    collect_targets, filter_git_paths, normalize_display_path, strip_prefix_aware,
+    LintTarget, TargetSource, build_positive_overrides, canonicalize_dir, canonicalize_parent,
+    classify_path, clean_lexical_path, collect_targets, filter_git_paths, normalize_display_path,
+    strip_prefix_aware,
 };
 
 /// Upper bound for a single file or stdin payload (16 MiB) to guard against generated blobs.
@@ -135,7 +136,7 @@ pub(crate) struct PerFileRuleMatchers {
 
 impl PerFileRuleMatchers {
     pub(crate) fn compile(glob_root: &Path, config: &Config) -> io::Result<Self> {
-        let clean_root = clean_lexical_path(glob_root.to_path_buf());
+        let clean_root = canonicalize_dir(glob_root);
         let cjk_paths =
             if config.rules.forbid_cjk_comments && !config.forbid_cjk_comments.paths.is_empty() {
                 Some(build_positive_overrides(
@@ -206,6 +207,7 @@ pub(crate) fn lint_file_batch(
     targets: &[LintTarget],
     config: &Config,
 ) -> io::Result<BatchOutcome> {
+    let canon_cwd = canonicalize_dir(cwd);
     let matchers = PerFileRuleMatchers::compile(glob_root, config)?;
     let plan = compile_plan(config);
 
@@ -218,13 +220,15 @@ pub(crate) fn lint_file_batch(
     };
 
     let mut outcome = if workers <= 1 {
-        lint_chunk(cwd, targets, config, &matchers, &plan)?
+        lint_chunk(&canon_cwd, targets, config, &matchers, &plan)?
     } else {
         let chunk_size = targets.len().div_ceil(workers);
         let results: Vec<io::Result<BatchOutcome>> = thread::scope(|scope| {
             let handles: Vec<_> = targets
                 .chunks(chunk_size)
-                .map(|chunk| scope.spawn(|| lint_chunk(cwd, chunk, config, &matchers, &plan)))
+                .map(|chunk| {
+                    scope.spawn(|| lint_chunk(&canon_cwd, chunk, config, &matchers, &plan))
+                })
                 .collect();
             handles
                 .into_iter()

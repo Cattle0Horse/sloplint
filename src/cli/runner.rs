@@ -9,9 +9,9 @@ use std::{
 use crate::{
     config::{DEFAULT_CONFIG_FILE, find_project_config_upward, load_config},
     files::{
-        BatchOutcome, FileDiagnostic, MAX_FILE_BYTES, PerFileRuleMatchers, classify_path,
-        clean_lexical_path, collect_git_files, collect_targets, compile_plan, filter_git_paths,
-        lint_file_batch, normalize_display_path,
+        BatchOutcome, FileDiagnostic, MAX_FILE_BYTES, PerFileRuleMatchers, canonicalize_dir,
+        canonicalize_parent, classify_path, clean_lexical_path, collect_git_files, collect_targets,
+        compile_plan, filter_git_paths, lint_file_batch, normalize_display_path,
     },
     json::JsonValue,
     lint::{FileKind, RuleId, all_rules},
@@ -111,11 +111,11 @@ fn run_check<R: Read, W: Write, E: Write>(
         };
 
         let virtual_path = Path::new(&args.stdin_filename);
-        let virtual_full = clean_lexical_path(if virtual_path.is_absolute() {
-            virtual_path.to_path_buf()
+        let virtual_full = if virtual_path.is_absolute() {
+            canonicalize_parent(virtual_path)
         } else {
-            cwd.join(virtual_path)
-        });
+            clean_lexical_path(canonicalize_dir(cwd).join(virtual_path))
+        };
         let kind = classify_path(&virtual_full).unwrap_or(FileKind::Markdown);
         let matchers = match PerFileRuleMatchers::compile(&loaded.project_root, &loaded.config) {
             Ok(m) => m,

@@ -421,18 +421,31 @@ fn find_user_fallback_config() -> Option<PathBuf> {
 }
 
 fn paths_equal_aware(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b))
+        && ca == cb
+    {
+        return true;
+    }
     if cfg!(windows) {
         a.to_string_lossy()
             .replace('\\', "/")
             .trim_end_matches('/')
             .eq_ignore_ascii_case(b.to_string_lossy().replace('\\', "/").trim_end_matches('/'))
     } else {
-        a == b
+        false
     }
 }
 
 fn is_ancestor_path(ancestor: &Path, child: &Path) -> bool {
     if child.starts_with(ancestor) {
+        return true;
+    }
+    if let (Ok(ca), Ok(cc)) = (fs::canonicalize(ancestor), fs::canonicalize(child))
+        && cc.starts_with(&ca)
+    {
         return true;
     }
     if cfg!(windows) {
