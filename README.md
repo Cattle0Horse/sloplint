@@ -5,7 +5,7 @@
 ## 命令概览
 
 ```text
-sloplint check [OPTIONS] [PATHS...]     检查全仓、指定路径或 Git 变更（支持 --changed / --staged / --base / --stdin / --format / --fail-on / --stats / --no-baseline / --no-cache）
+sloplint check [OPTIONS] [PATHS...]     检查全仓、指定路径或 Git 变更（支持 --changed / --staged / --base / --stdin / --format / --fail-on / --stats / --respect-gitignore / --no-exclude / --no-ignore / --no-baseline / --no-cache）
 sloplint baseline [--prune]             生成或刷新 .sloplint-baseline.json（--prune 仅清理已修复旧账，绝不吞入新问题）
 sloplint tune [--rule ID]               在交互终端按规则聚类分诊误报，实时预览影响后安全写回本仓配置或基线
 sloplint hook antigravity [--dry-run]   处理 Antigravity Stop 事件（--dry-run 直接试跑当前目录，不等待 stdin；自定义事件 JSON 可加 --stdin）
@@ -83,6 +83,7 @@ ok = ["这不是默认行为。另一处而是旧实现。"]
 
 include = []
 exclude = ["docs/vendor/**"]
+respect-gitignore = true
 baseline = ".sloplint-baseline.json"
 cache = true
 fail-on = "error"

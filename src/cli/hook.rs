@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use crate::{
     config::load_config,
     files::{
-        CacheRunConfig, GitScope, baseline::apply_configured_baseline, clean_lexical_path,
-        collect_git_files, filter_git_paths, lint_targets_cached,
+        CacheRunConfig, GitScope, IgnorePolicy, baseline::apply_configured_baseline,
+        clean_lexical_path, collect_git_files, filter_git_paths, lint_targets_cached,
     },
 };
 
@@ -187,7 +187,10 @@ fn evaluate_antigravity_stop<E: Write>(cwd: &Path, dry_run: bool, stderr: &mut E
         &git_files,
         &loaded.config.include,
         &loaded.config.exclude,
-        false,
+        IgnorePolicy {
+            respect_gitignore: loaded.config.respect_gitignore,
+            use_excludes: true,
+        },
     ) {
         Ok(d) => d,
         Err(err) => {

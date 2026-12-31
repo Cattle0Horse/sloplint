@@ -9,7 +9,7 @@
 - **派生契约自动校验**：[schema/sloplint.schema.json](schema/sloplint.schema.json)、[schema/rules.schema.json](schema/rules.schema.json)、`src/config.rs` 与 `src/lint/rule_pack.rs` 键集、`RULES_CATALOG` 与 `STARTER_CONFIG` 的一致性由 `just check-invariants` 强制锁定，禁止单边改动
 - **引擎与主观词库解耦**：二进制本体仅内置极少数低误报结构硬规则（`zh-slash`、`list-semicolons`、`forbid-cjk-comments`、`chat-artifacts`、`elision-comments`），不写死任何主观淘汰词表；中英文词表与有界间隔句式均通过外部 TOML 规则包（[schema/rules.schema.json](schema/rules.schema.json)）或内联 `[[rule]]` 声明，增删规则无需重新编译
 - **配置发现与优先级**：沿当前目录向上查找 `.sloplint.toml`（遇 `.git` 闭边界停止，遇 `$HOME` 开边界停止），按命令行显式 `--config` > 项目 `.sloplint.toml` > 用户级兜底配置（`$SLOPLINT_USER_CONFIG`、`$XDG_CONFIG_HOME/sloplint/sloplint.toml`、`~/.config/sloplint/sloplint.toml`、`%APPDATA%/sloplint/sloplint.toml` 或 `~/.sloplint.toml`）解析；项目配置存在时完全屏蔽用户级配置且不合并，传 `--no-config` 或 `--isolated` 忽略全部配置文件
-- **全仓默认扫描加显式排除**：遵循 `.gitignore`，跳过常见锁文件与二进制文件；按文件类型自动路由 Markdown 正文扫描或 6 类源码注释扫描（中英文注释均覆盖），`prose` 作用域默认跳过 Markdown 引用块、行内代码、代码块与 URL
+- **全仓默认扫描加显式排除**：默认遵守 `.gitignore`、`.ignore` 与 `.git/info/exclude`（可通过 `respect-gitignore = false` 或 `--respect-gitignore=false` 关闭，与 `exclude` 及 `--no-exclude` 独立控制，显式单文件路径绕过 `.gitignore` 但仍受 `exclude` 约束），跳过常见锁文件与二进制文件；按文件类型自动路由 Markdown 正文扫描或 6 类源码注释扫描（中英文注释均覆盖），`prose` 作用域默认跳过 Markdown 引用块、行内代码、代码块与 URL
 - **基线、缓存与只读检查**：`check` 不自动改写源码，仅通过 `baseline` 冻结历史债务（内容指纹 + 计数抵消，`--prune` 只删不增），文件级缓存存在项目外用户缓存目录并绑定生效配置与规则文件哈希
 - **交互分诊与 Hook 提示隔离**：`sloplint tune` 仅限交互终端，非交互立即退出 `2`；`sloplint hook antigravity` 仅在命中达到 `fail-on` 门槛时拦截，在 `continuationActive == true` 或 `terminationReason != "NO_TOOL_CALL"` 时必须直接输出 `{}` 放行，且绝不向 Agent 输出交互命令或鼓励其放宽 `.sloplint.toml`
 - **退出码契约**：`0` 表示通过或执行完成，`1` 表示 `check` 发现达到 `fail-on` 门槛的违规，`2` 表示参数、配置、规则样例自检或 I/O 错误

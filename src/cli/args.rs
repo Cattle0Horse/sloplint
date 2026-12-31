@@ -131,9 +131,27 @@ struct RawCheckArgs {
     #[arg(long = "no-config", alias = "isolated")]
     no_config: bool,
 
-    /// Ignore `.gitignore` and config `exclude` globs
-    #[arg(long = "no-ignore")]
+    /// Respect `.gitignore`, `.ignore`, and git exclude files during directory walks
+    #[arg(
+        long = "respect-gitignore",
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true
+    )]
+    respect_gitignore: Option<bool>,
+
+    /// Disable all `exclude` patterns (while still honoring `respect-gitignore`)
+    #[arg(long = "no-exclude")]
+    no_exclude: bool,
+
+    /// Ignore both `.gitignore`/`.ignore` files and `exclude` patterns
+    #[arg(long = "no-ignore", conflicts_with_all = ["respect_gitignore", "no_exclude"])]
     no_ignore: bool,
+
+    /// Include only matching relative paths (repeatable; overrides config `include`)
+    #[arg(long = "include", value_name = "GLOB")]
+    includes: Vec<String>,
 
     /// Exclude matching relative paths (repeatable)
     #[arg(long = "exclude", value_name = "GLOB")]
@@ -162,7 +180,10 @@ pub(super) struct CheckArgs {
     pub(super) no_cache: bool,
     pub(super) config_path: Option<PathBuf>,
     pub(super) no_config: bool,
+    pub(super) respect_gitignore: Option<bool>,
+    pub(super) no_exclude: bool,
     pub(super) no_ignore: bool,
+    pub(super) includes: Vec<String>,
     pub(super) excludes: Vec<String>,
     pub(super) only_rules: Vec<String>,
     pub(super) ignore_rules: Vec<String>,
@@ -330,7 +351,10 @@ where
                 no_cache: raw.no_cache,
                 config_path: raw.config_path,
                 no_config: raw.no_config,
+                respect_gitignore: raw.respect_gitignore,
+                no_exclude: raw.no_exclude,
                 no_ignore: raw.no_ignore,
+                includes: raw.includes,
                 excludes: raw.excludes,
                 only_rules: raw.only_rules,
                 ignore_rules: raw.ignore_rules,

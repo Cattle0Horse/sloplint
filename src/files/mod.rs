@@ -26,9 +26,9 @@ use crate::{
 
 use cache::{CachedFileRecord, FileCache, compute_config_hash, hash_file_content};
 pub(crate) use discovery::{
-    LintTarget, TargetSource, build_positive_overrides, canonicalize_dir, canonicalize_parent,
-    classify_path, clean_lexical_path, collect_targets, filter_git_paths, normalize_display_path,
-    strip_prefix_aware,
+    IgnorePolicy, LintTarget, TargetSource, build_positive_overrides, canonicalize_dir,
+    canonicalize_parent, classify_path, clean_lexical_path, collect_targets, filter_git_paths,
+    normalize_display_path, strip_prefix_aware,
 };
 
 /// Upper bound for a single file or stdin payload (16 MiB) to guard against generated blobs.

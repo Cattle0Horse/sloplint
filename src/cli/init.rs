@@ -20,6 +20,7 @@ pub const STARTER_CONFIG: &str = "\
 
 include = []
 exclude = []
+respect-gitignore = true
 # baseline = \".sloplint-baseline.json\"
 cache = true
 fail-on = \"error\"

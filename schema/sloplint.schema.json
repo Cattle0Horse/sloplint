@@ -15,7 +15,12 @@
       "type": "array",
       "items": { "type": "string" },
       "default": [],
-      "description": "Relative path globs excluded from scanning."
+      "description": "Relative path globs excluded from scanning (applies to both directory walks and explicit file paths unless disabled via --no-exclude or --no-ignore)."
+    },
+    "respect-gitignore": {
+      "type": "boolean",
+      "default": true,
+      "description": "Respect .gitignore, .ignore, global gitignore, and .git/info/exclude when scanning directories (explicitly named files bypass ignore files)."
     },
     "baseline": {
       "type": "string",

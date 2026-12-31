@@ -751,3 +751,73 @@ fn stdin_cli_filters_git_base_subdir_and_git_config_boundary_work() {
         "parent config leaked across .git boundary: stdout={stdout} stderr={stderr}"
     );
 }
+
+#[test]
+fn respect_gitignore_dot_ignore_and_no_exclude_are_independent() {
+    let dir = TempDir::new("ignore-align");
+    dir.git(&["init"]);
+    dir.write(".gitignore", "gitignored.md\n");
+    dir.write(".ignore", "dotignored.md\n");
+    dir.write(
+        ".sloplint.toml",
+        "cache = false\nexclude = [\"excluded.md\"]\n",
+    );
+    dir.write("gitignored.md", "构建/浏览器\n");
+    dir.write("dotignored.md", "构建/浏览器\n");
+    dir.write("excluded.md", "构建/浏览器\n");
+    dir.write("docs/normal.md", "# 正常\n");
+
+    // 1. Defaults: directory walk skips `.gitignore`, `.ignore`, and `exclude`.
+    let (code, stdout, stderr) = invoke(&dir.path, &["check"], "");
+    assert_eq!(code, EXIT_OK, "stdout={stdout} stderr={stderr}");
+
+    // 2. Explicit file paths bypass `.gitignore`/`.ignore`, while still honoring `exclude`.
+    let (code, stdout, _) = invoke(&dir.path, &["check", "gitignored.md"], "");
+    assert_eq!(code, EXIT_VIOLATIONS, "{stdout}");
+    let (code, stdout, _) = invoke(&dir.path, &["check", "excluded.md"], "");
+    assert_eq!(
+        code, EXIT_OK,
+        "excluded explicit file must be skipped: {stdout}"
+    );
+
+    // 3. `--respect-gitignore=false` scans `.gitignore` & `.ignore` while STILL honoring `exclude`.
+    let (code, stdout, _) = invoke(&dir.path, &["check", "--respect-gitignore=false"], "");
+    assert_eq!(code, EXIT_VIOLATIONS, "{stdout}");
+    assert!(stdout.contains("gitignored.md"), "{stdout}");
+    assert!(stdout.contains("dotignored.md"), "{stdout}");
+    assert!(!stdout.contains("excluded.md"), "{stdout}");
+
+    // 4. `--no-exclude` scans `exclude` (dir walk & explicit file) while STILL honoring `.gitignore`/`.ignore`.
+    let (code, stdout, _) = invoke(&dir.path, &["check", "--no-exclude"], "");
+    assert_eq!(code, EXIT_VIOLATIONS, "{stdout}");
+    assert!(stdout.contains("excluded.md"), "{stdout}");
+    assert!(!stdout.contains("gitignored.md"), "{stdout}");
+    assert!(!stdout.contains("dotignored.md"), "{stdout}");
+
+    // 5. Config `respect-gitignore = false` works; CLI `--respect-gitignore` re-enables it
+    // cleanly even when followed by a positional path.
+    dir.write(
+        ".sloplint.toml",
+        "cache = false\nrespect-gitignore = false\nexclude = [\"excluded.md\"]\n",
+    );
+    let (code, stdout, _) = invoke(&dir.path, &["check"], "");
+    assert_eq!(code, EXIT_VIOLATIONS, "{stdout}");
+    assert!(
+        stdout.contains("gitignored.md") && stdout.contains("dotignored.md"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("excluded.md"), "{stdout}");
+
+    let (code, stdout, stderr) = invoke(&dir.path, &["check", "--respect-gitignore", "."], "");
+    assert_eq!(code, EXIT_OK, "stdout={stdout} stderr={stderr}");
+
+    // 6. `--no-ignore` bypasses both ignore files and `exclude`, while `--include` scopes results.
+    let (code, stdout, _) = invoke(
+        &dir.path,
+        &["check", "--no-ignore", "--include", "excluded.md"],
+        "",
+    );
+    assert_eq!(code, EXIT_VIOLATIONS, "{stdout}");
+    assert!(stdout.contains("excluded.md"), "{stdout}");
+    assert!(!stdout.contains("gitignored.md"), "{stdout}");
+}

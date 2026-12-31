@@ -13,7 +13,7 @@ use toml_edit::{Array, DocumentMut, Item, Table, value};
 use crate::{
     config::{DEFAULT_BASELINE_FILE, DEFAULT_CONFIG_FILE, load_config},
     files::{
-        CacheRunConfig, FileDiagnostic,
+        CacheRunConfig, FileDiagnostic, IgnorePolicy,
         baseline::{append_to_baseline, apply_configured_baseline, resolve_baseline_path},
         collect_targets, lint_targets_cached,
     },
@@ -72,7 +72,10 @@ pub(super) fn run_tune<R: Read, W: Write, E: Write>(
         &[],
         &loaded.config.include,
         &loaded.config.exclude,
-        false,
+        IgnorePolicy {
+            respect_gitignore: loaded.config.respect_gitignore,
+            use_excludes: true,
+        },
     ) {
         Ok(d) => d,
         Err(err) => {

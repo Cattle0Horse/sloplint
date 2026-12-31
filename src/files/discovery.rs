@@ -68,6 +68,14 @@ pub(crate) struct LintTarget {
     pub(crate) source: TargetSource,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct IgnorePolicy {
+    /// Respect `.gitignore`, `.ignore`, global gitignore, and `.git/info/exclude` during directory walks.
+    pub(crate) respect_gitignore: bool,
+    /// Apply configured and CLI `exclude` patterns (both directory walks and explicit file paths).
+    pub(crate) use_excludes: bool,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct DiscoveryResult {
     pub(crate) targets: Vec<LintTarget>,
@@ -322,7 +330,7 @@ fn build_exclude_overrides(glob_root: &Path, excludes: &[String]) -> io::Result<
     })
 }
 
-/// Collects target files according to explicit paths (or full repo walk), `.gitignore`,
+/// Collects target files according to explicit paths (or full repo walk), ignore files,
 /// and include/exclude globs anchored at `glob_root`.
 pub(crate) fn collect_targets(
     cwd: &Path,
@@ -330,10 +338,11 @@ pub(crate) fn collect_targets(
     raw_paths: &[PathBuf],
     includes: &[String],
     excludes: &[String],
-    no_ignore: bool,
+    policy: IgnorePolicy,
 ) -> io::Result<DiscoveryResult> {
     let clean_cwd = canonicalize_dir(cwd);
-    let matcher = PathMatcher::new(glob_root, includes, if no_ignore { &[] } else { excludes })?;
+    let active_excludes: &[String] = if policy.use_excludes { excludes } else { &[] };
+    let matcher = PathMatcher::new(glob_root, includes, active_excludes)?;
     let mut collected: BTreeMap<PathBuf, LintTarget> = BTreeMap::new();
     let mut skipped_by_filters = 0usize;
 
@@ -341,7 +350,7 @@ pub(crate) fn collect_targets(
         collect_directory(
             &clean_cwd,
             &matcher,
-            no_ignore,
+            policy,
             &mut collected,
             &mut skipped_by_filters,
         )?;
@@ -368,14 +377,16 @@ pub(crate) fn collect_targets(
             collect_directory(
                 &full,
                 &matcher,
-                no_ignore,
+                policy,
                 &mut collected,
                 &mut skipped_by_filters,
             )?;
         } else if meta.is_file() {
             let full = canonicalize_parent(&joined);
             if let Some(kind) = classify_path(&full) {
-                if no_ignore || !matcher.is_excluded(&full, false) {
+                // Explicit file paths bypass `.gitignore`/`.ignore`, while still honoring
+                // `exclude` patterns unless `--no-exclude` / `--no-ignore` is set (matches rumdl).
+                if !matcher.is_excluded(&full, false) {
                     collected
                         .entry(full.clone())
                         .and_modify(|existing| existing.is_explicit_file = true)
@@ -406,11 +417,12 @@ pub(crate) fn filter_git_paths(
     git_files: &GitFiles,
     includes: &[String],
     excludes: &[String],
-    no_ignore: bool,
+    policy: IgnorePolicy,
 ) -> io::Result<DiscoveryResult> {
     let clean_cwd = canonicalize_dir(cwd);
     let clean_repo = canonicalize_dir(&git_files.repo_root);
-    let matcher = PathMatcher::new(glob_root, includes, if no_ignore { &[] } else { excludes })?;
+    let active_excludes: &[String] = if policy.use_excludes { excludes } else { &[] };
+    let matcher = PathMatcher::new(glob_root, includes, active_excludes)?;
     let mut collected: BTreeMap<PathBuf, LintTarget> = BTreeMap::new();
     let mut skipped_by_filters = 0usize;
 
@@ -426,7 +438,7 @@ pub(crate) fn filter_git_paths(
         let Some(kind) = classify_path(&full) else {
             continue;
         };
-        if !no_ignore && (matcher.is_excluded(&full, false) || !matcher.is_included(&full)) {
+        if matcher.is_excluded(&full, false) || !matcher.is_included(&full) {
             skipped_by_filters += 1;
             continue;
         }
@@ -460,7 +472,7 @@ fn is_in_git_repo(dir: &Path) -> bool {
 fn collect_directory(
     dir: &Path,
     matcher: &PathMatcher,
-    no_ignore: bool,
+    policy: IgnorePolicy,
     out: &mut BTreeMap<PathBuf, LintTarget>,
     skipped_by_filters: &mut usize,
 ) -> io::Result<()> {
@@ -470,10 +482,10 @@ fn collect_directory(
     let mut builder = WalkBuilder::new(dir);
     builder
         .hidden(false)
-        .ignore(false)
-        .git_ignore(!no_ignore)
-        .git_global(!no_ignore)
-        .git_exclude(!no_ignore)
+        .ignore(policy.respect_gitignore)
+        .git_ignore(policy.respect_gitignore)
+        .git_global(policy.respect_gitignore)
+        .git_exclude(policy.respect_gitignore)
         .require_git(true)
         .follow_links(false)
         .filter_entry(move |entry| {
@@ -488,10 +500,13 @@ fn collect_directory(
                 if name == ".git" {
                     return false;
                 }
-                if !in_git && !no_ignore && DEFAULT_IGNORED_DIRS.contains(&name.as_ref()) {
+                if !in_git
+                    && policy.respect_gitignore
+                    && DEFAULT_IGNORED_DIRS.contains(&name.as_ref())
+                {
                     return false;
                 }
-                if !no_ignore {
+                if policy.use_excludes {
                     let clean_entry = clean_lexical_path(entry.path().to_path_buf());
                     let owned = strip_prefix_aware(&filter_root, &clean_entry);
                     let rel = owned.as_deref().unwrap_or(&clean_entry);
@@ -512,7 +527,7 @@ fn collect_directory(
             let Some(kind) = classify_path(&full) else {
                 continue;
             };
-            if no_ignore || (!matcher.is_excluded(&full, false) && matcher.is_included(&full)) {
+            if !matcher.is_excluded(&full, false) && matcher.is_included(&full) {
                 out.entry(full.clone()).or_insert(LintTarget {
                     path: full,
                     kind,

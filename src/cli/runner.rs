@@ -15,8 +15,8 @@ use crate::{
         Config, DEFAULT_BASELINE_FILE, DEFAULT_CONFIG_FILE, find_project_config_upward, load_config,
     },
     files::{
-        BatchOutcome, CacheRunConfig, FileDiagnostic, FileSuppression, MAX_FILE_BYTES,
-        PerFileRuleMatchers,
+        BatchOutcome, CacheRunConfig, FileDiagnostic, FileSuppression, IgnorePolicy,
+        MAX_FILE_BYTES, PerFileRuleMatchers,
         baseline::{
             BaselineSummary, apply_configured_baseline, build_baseline, load_baseline,
             prune_baseline, resolve_baseline_path, write_baseline_atomic,
@@ -147,8 +147,22 @@ fn run_check<R: Read, W: Write, E: Write>(
         return EXIT_ERROR;
     }
 
+    let includes = if args.includes.is_empty() {
+        &loaded.config.include
+    } else {
+        &args.includes
+    };
     let mut excludes = loaded.config.exclude.clone();
     excludes.extend(args.excludes.iter().cloned());
+    let ignore_policy = IgnorePolicy {
+        respect_gitignore: if args.no_ignore {
+            false
+        } else {
+            args.respect_gitignore
+                .unwrap_or(loaded.config.respect_gitignore)
+        },
+        use_excludes: !args.no_ignore && !args.no_exclude,
+    };
 
     let cache_cfg = CacheRunConfig {
         enabled: !args.no_cache,
@@ -236,9 +250,9 @@ fn run_check<R: Read, W: Write, E: Write>(
             cwd,
             &loaded.project_root,
             &git_files,
-            &loaded.config.include,
+            includes,
             &excludes,
-            args.no_ignore,
+            ignore_policy,
         ) {
             Ok(d) => d,
             Err(err) => {
@@ -258,9 +272,9 @@ fn run_check<R: Read, W: Write, E: Write>(
             cwd,
             &loaded.project_root,
             &args.paths,
-            &loaded.config.include,
+            includes,
             &excludes,
-            args.no_ignore,
+            ignore_policy,
         ) {
             Ok(d) => d,
             Err(err) => {
@@ -360,7 +374,10 @@ fn run_baseline<W: Write, E: Write>(
         &[],
         &loaded.config.include,
         &loaded.config.exclude,
-        false,
+        IgnorePolicy {
+            respect_gitignore: loaded.config.respect_gitignore,
+            use_excludes: true,
+        },
     ) {
         Ok(d) => d,
         Err(err) => {
@@ -849,6 +866,7 @@ fn run_config<W: Write, E: Write>(
             let _ = writeln!(stdout, "config source:    {source}");
             let _ = writeln!(stdout, "include:          {:?}", cfg.include);
             let _ = writeln!(stdout, "exclude:          {:?}", cfg.exclude);
+            let _ = writeln!(stdout, "respect-gitignore: {}", cfg.respect_gitignore);
             let _ = writeln!(
                 stdout,
                 "baseline:         {}",

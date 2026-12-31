@@ -26,6 +26,7 @@ pub const SCHEMA_URL: &str =
 pub const SCHEMA_TOP_KEYS: &[&str] = &[
     "include",
     "exclude",
+    "respect-gitignore",
     "baseline",
     "cache",
     "fail-on",
@@ -163,6 +164,8 @@ struct RawConfig {
     include: Vec<String>,
     #[serde(default)]
     exclude: Vec<String>,
+    #[serde(default = "default_true")]
+    respect_gitignore: bool,
     baseline: Option<String>,
     #[serde(default = "default_true")]
     cache: bool,
@@ -194,6 +197,7 @@ const fn default_fail_on() -> FailOn {
 pub struct Config {
     pub include: Vec<String>,
     pub exclude: Vec<String>,
+    pub respect_gitignore: bool,
     pub baseline: Option<String>,
     pub cache: bool,
     pub fail_on: FailOn,
@@ -214,6 +218,7 @@ impl Default for Config {
         Self {
             include: Vec::new(),
             exclude: Vec::new(),
+            respect_gitignore: true,
             baseline: None,
             cache: true,
             fail_on: FailOn::Error,
@@ -769,6 +774,7 @@ fn parse_config_raw(input: &str) -> Result<ParsedConfig, String> {
         config: Config {
             include: raw.include,
             exclude: raw.exclude,
+            respect_gitignore: raw.respect_gitignore,
             baseline,
             cache: raw.cache,
             fail_on: raw.fail_on,
