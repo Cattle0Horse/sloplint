@@ -1,6 +1,6 @@
 - id: sloplint
   name: Check LLM expression quirks and comment quality
-  description: Checks Markdown documents and code/config comments for LLM jargon, Chinese slash misuse, and overloaded list items.
+  description: Static linter for bilingual LLM expression quirks, chat artifacts, elision comments, and declarative writing rules.
   entry: sloplint check
   language: rust
   types: [text]

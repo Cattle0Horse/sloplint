@@ -4,6 +4,7 @@ mod args;
 mod hook;
 mod init;
 mod runner;
+mod tune;
 
 use std::io::{self, IsTerminal};
 

@@ -1,9 +1,11 @@
 //! String- and regex-aware comment extractor for `#`, `//`, `/* */`, Rust, Go, CSS, and Astro files.
+//! Scans both English and CJK comments with audited inline suppression directives.
 
 use super::{
-    CommentStyle, CompiledLintPlan, Diagnostic, DisableFilter, FileLintOverrides, contains_han,
+    CommentStyle, CompiledLintPlan, DisableFilter, FileLintOverrides, LintReport, RuleScope,
+    SuppressionTracker, contains_han,
     markdown::{mask_inline_code_spans, mask_urls_and_link_targets},
-    rules,
+    rules::{self, SegmentCtx},
 };
 
 struct CommentChunk<'a> {
@@ -26,8 +28,13 @@ pub(super) fn lint_comments(
     style: CommentStyle,
     plan: &CompiledLintPlan<'_>,
     overrides: &FileLintOverrides,
-) -> Vec<Diagnostic> {
+) -> LintReport {
     let body = content.strip_prefix('\u{FEFF}').unwrap_or(content);
+    let raw_lines: Vec<&str> = body
+        .lines()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+
     let chunks = match style {
         CommentStyle::Hash => extract_hash_comments(body),
         CommentStyle::Slash => extract_slash_comments(body, SlashDialect::Generic),
@@ -38,107 +45,234 @@ pub(super) fn lint_comments(
     };
 
     let mut diagnostics = Vec::new();
-    let mut file_disabled = overrides.ignored_rules.clone();
-    let mut next_line_disabled: Option<(usize, DisableFilter)> = None;
+    let mut tracker = SuppressionTracker::default();
+    let mut file_directive_ids: Vec<usize> = Vec::new();
+    let mut next_line_directive: Option<(usize, usize)> = None;
 
     for chunk in chunks {
-        // Keep `next_line_disabled` active across every comment chunk on `target_line`
-        // (e.g. multiple block comments on the same line); clear once we move past it.
-        if let Some((target_line, _)) = &next_line_disabled
-            && chunk.line > *target_line
+        let raw_line = raw_lines
+            .get(chunk.line.saturating_sub(1))
+            .copied()
+            .unwrap_or(chunk.text);
+
+        if let Some((target_line, _)) = next_line_directive
+            && chunk.line > target_line
         {
-            next_line_disabled = None;
+            next_line_directive = None;
         }
 
-        if let Some(file_filter) = parse_ignore_file(chunk.text) {
-            file_disabled.merge(&file_filter);
-            continue;
-        }
-        if let Some(next_filter) = parse_ignore_next_line(chunk.text) {
-            next_line_disabled = Some((chunk.line + 1, next_filter));
-            continue;
-        }
-
-        let mut disabled = file_disabled.clone();
-        if let Some((target_line, filter)) = &next_line_disabled
-            && *target_line == chunk.line
+        let mut active_ids = file_directive_ids.clone();
+        if let Some((target_line, id)) = next_line_directive
+            && target_line == chunk.line
         {
-            disabled.merge(filter);
-        }
-        if let Some(inline_filter) = parse_inline_ignore(chunk.text) {
-            disabled.merge(&inline_filter);
+            active_ids.push(id);
         }
 
-        // Skip pure ASCII comments quickly (also keeps zero false positives on English codebases).
-        if !contains_han(chunk.text) {
+        // Strip trailing inline `sloplint-ignore[...]: reason` before running lint rules
+        // so the directive reason text itself is never flagged by rules like `forbid-cjk-comments`.
+        let effective_text = match parse_comment_directive(chunk.text) {
+            Some(CommentDirective::IgnoreFile {
+                col_chars,
+                filter,
+                reason,
+            }) => {
+                let id = tracker.register(
+                    chunk.line,
+                    chunk.col_offset + col_chars + 1,
+                    filter,
+                    reason,
+                    raw_line,
+                );
+                file_directive_ids.push(id);
+                continue;
+            }
+            Some(CommentDirective::IgnoreNextLine {
+                col_chars,
+                filter,
+                reason,
+            }) => {
+                let id = tracker.register(
+                    chunk.line,
+                    chunk.col_offset + col_chars + 1,
+                    filter,
+                    reason,
+                    raw_line,
+                );
+                next_line_directive = Some((chunk.line + 1, id));
+                continue;
+            }
+            Some(CommentDirective::Inline {
+                byte_idx,
+                col_chars,
+                filter,
+                reason,
+            }) => {
+                let id = tracker.register(
+                    chunk.line,
+                    chunk.col_offset + col_chars + 1,
+                    filter,
+                    reason,
+                    raw_line,
+                );
+                active_ids.push(id);
+                &chunk.text[..byte_idx]
+            }
+            None => chunk.text,
+        };
+
+        if effective_text.trim().is_empty() {
             continue;
         }
 
-        rules::check_forbid_cjk_comment(
-            chunk.text,
-            chunk.line,
-            chunk.col_offset,
-            overrides.forbid_cjk_comments,
-            &disabled,
-            &mut diagnostics,
-        );
+        let mut candidates = Vec::new();
 
-        let masked_urls = mask_urls_and_link_targets(chunk.text);
-        rules::check_banned_terms(
-            &masked_urls,
-            chunk.line,
-            chunk.col_offset,
-            plan,
-            &disabled,
-            &mut diagnostics,
-        );
+        // 1. `Raw` scope inside comment (catches URL tracking residue and invisible chars).
+        let raw_ctx = SegmentCtx {
+            scope: RuleScope::Raw,
+            line_no: chunk.line,
+            col_offset: chunk.col_offset,
+            raw_line,
+            is_paragraph_start: true,
+            is_paragraph_end: true,
+        };
+        rules::check_chat_artifacts(effective_text, &raw_ctx, plan, true, &mut candidates);
+        rules::check_declarative_rules(effective_text, &raw_ctx, plan, &mut candidates);
 
+        // 2. `Comment` scope: runs on BOTH English and CJK comments.
+        let comment_ctx = SegmentCtx {
+            scope: RuleScope::Comment,
+            line_no: chunk.line,
+            col_offset: chunk.col_offset,
+            raw_line,
+            is_paragraph_start: true,
+            is_paragraph_end: true,
+        };
+        rules::check_elision_comment(effective_text, &comment_ctx, plan, &mut candidates);
+
+        if contains_han(effective_text) {
+            rules::check_forbid_cjk_comment(
+                effective_text,
+                &comment_ctx,
+                overrides.forbid_cjk_comments,
+                &mut candidates,
+            );
+        }
+
+        let masked_urls = mask_urls_and_link_targets(effective_text);
         let masked_prose = mask_inline_code_spans(&masked_urls);
-        rules::check_zh_slash(
-            &masked_prose,
-            chunk.line,
-            chunk.col_offset,
-            plan,
-            &disabled,
-            &mut diagnostics,
-        );
+
+        if contains_han(effective_text) {
+            rules::check_zh_slash(&masked_prose, &comment_ctx, plan, &mut candidates);
+        }
+        rules::check_declarative_rules(&masked_prose, &comment_ctx, plan, &mut candidates);
+
+        for diag in candidates {
+            if !tracker.is_suppressed(&diag.rule, &overrides.ignored_rules, &active_ids) {
+                diagnostics.push(diag);
+            }
+        }
     }
 
-    diagnostics.retain(|d| !file_disabled.suppresses(d.rule));
-    diagnostics
+    let suppressions = tracker.finalize(
+        &file_directive_ids,
+        &overrides.ignored_rules,
+        plan.suppressions,
+        &mut diagnostics,
+    );
+
+    LintReport {
+        diagnostics,
+        suppressions,
+    }
 }
 
-fn parse_ignore_file(text: &str) -> Option<DisableFilter> {
-    let idx = text.find("sloplint-ignore-file")?;
-    Some(parse_bracket_rules(
-        &text[idx + "sloplint-ignore-file".len()..],
-    ))
+enum CommentDirective {
+    IgnoreFile {
+        col_chars: usize,
+        filter: DisableFilter,
+        reason: Option<String>,
+    },
+    IgnoreNextLine {
+        col_chars: usize,
+        filter: DisableFilter,
+        reason: Option<String>,
+    },
+    Inline {
+        byte_idx: usize,
+        col_chars: usize,
+        filter: DisableFilter,
+        reason: Option<String>,
+    },
 }
 
-fn parse_ignore_next_line(text: &str) -> Option<DisableFilter> {
-    let idx = text.find("sloplint-ignore-next-line")?;
-    Some(parse_bracket_rules(
-        &text[idx + "sloplint-ignore-next-line".len()..],
-    ))
-}
-
-fn parse_inline_ignore(text: &str) -> Option<DisableFilter> {
-    let idx = text.find("sloplint-ignore")?;
-    let rest = &text[idx + "sloplint-ignore".len()..];
-    if rest.starts_with("-next-line") || rest.starts_with("-file") {
+/// Parses at most one `sloplint-ignore*` directive outside inline backtick spans,
+/// masking once to locate the keyword and extracting `[rules]: reason` from the original
+/// unmasked comment text so backticks inside reason text are preserved verbatim.
+fn parse_comment_directive(text: &str) -> Option<CommentDirective> {
+    if !text.contains("sloplint-ignore") {
         return None;
     }
-    Some(parse_bracket_rules(rest))
+    let masked = mask_inline_code_spans(text);
+    let locate = |keyword: &str| -> Option<(usize, usize, &str)> {
+        let masked_idx = masked.find(keyword)?;
+        let col_chars = masked[..masked_idx].chars().count();
+        let orig_byte_idx = text
+            .char_indices()
+            .nth(col_chars)
+            .map_or(text.len(), |(b, _)| b);
+        let after = text.get(orig_byte_idx + keyword.len()..)?;
+        Some((orig_byte_idx, col_chars, after))
+    };
+
+    if let Some((_, col_chars, after)) = locate("sloplint-ignore-file") {
+        let (filter, reason) = parse_bracket_rules_and_reason(after);
+        return Some(CommentDirective::IgnoreFile {
+            col_chars,
+            filter,
+            reason,
+        });
+    }
+    if let Some((_, col_chars, after)) = locate("sloplint-ignore-next-line") {
+        let (filter, reason) = parse_bracket_rules_and_reason(after);
+        return Some(CommentDirective::IgnoreNextLine {
+            col_chars,
+            filter,
+            reason,
+        });
+    }
+    if let Some((byte_idx, col_chars, after)) = locate("sloplint-ignore") {
+        let (filter, reason) = parse_bracket_rules_and_reason(after);
+        return Some(CommentDirective::Inline {
+            byte_idx,
+            col_chars,
+            filter,
+            reason,
+        });
+    }
+    None
 }
 
-fn parse_bracket_rules(rest: &str) -> DisableFilter {
+fn parse_bracket_rules_and_reason(rest: &str) -> (DisableFilter, Option<String>) {
     let trimmed = rest.trim_start();
-    if let Some(after_open) = trimmed.strip_prefix('[')
+    let (filter, after_rules) = if let Some(after_open) = trimmed.strip_prefix('[')
         && let Some(close) = after_open.find(']')
     {
-        return DisableFilter::parse_rule_list(&after_open[..close]);
-    }
-    DisableFilter::all()
+        (
+            DisableFilter::parse_rule_list(&after_open[..close]),
+            &after_open[close + 1..],
+        )
+    } else {
+        (DisableFilter::all(), trimmed)
+    };
+
+    let reason = after_rules
+        .trim_start()
+        .strip_prefix(':')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    (filter, reason)
 }
 
 fn extract_hash_comments(body: &str) -> Vec<CommentChunk<'_>> {
@@ -156,7 +290,6 @@ fn extract_hash_comments(body: &str) -> Vec<CommentChunk<'_>> {
 
         while i < bytes.len() {
             if let Some(delim) = in_triple {
-                // Compare on raw byte slices so non-ASCII continuation bytes never panic.
                 if bytes[i..].starts_with(delim) {
                     in_triple = None;
                     i += 3;
@@ -179,8 +312,6 @@ fn extract_hash_comments(body: &str) -> Vec<CommentChunk<'_>> {
                 continue;
             }
             if in_single {
-                // Handle Python `\'` escapes when another closing `'` exists on the same line,
-                // while still closing TOML literal strings like `'C:\dir\'`.
                 if bytes[i] == b'\\'
                     && i + 1 < bytes.len()
                     && bytes[i + 1] == b'\''
@@ -221,20 +352,17 @@ fn extract_hash_comments(body: &str) -> Vec<CommentChunk<'_>> {
             match bytes[i] {
                 b'"' => in_double = true,
                 b'\'' => {
-                    // Ignore apostrophes embedded in unquoted English words (e.g. YAML `don't`).
                     if i == 0 || !bytes[i - 1].is_ascii_alphanumeric() {
                         in_single = true;
                     }
                 }
                 b'`' => in_backtick = true,
                 b'#' => {
-                    // Skip shell `$#` / `${#var}` expansions and bare URL fragments `https://a#b`.
                     if is_shell_or_url_hash(bytes, i) {
                         i += 1;
                         continue;
                     }
                     let rest = &line[i + 1..];
-                    // Skip shebangs (`#!`) and schema/tool directives (`#:schema ...`).
                     if (line_no == 1 && rest.starts_with('!')) || rest.starts_with(':') {
                         break;
                     }
@@ -262,7 +390,6 @@ fn is_shell_or_url_hash(bytes: &[u8], hash_idx: usize) -> bool {
     if hash_idx >= 2 && bytes[hash_idx - 2] == b'$' && bytes[hash_idx - 1] == b'{' {
         return true;
     }
-    // Check if `#` is part of an unquoted URL token containing `://`.
     let mut start = hash_idx;
     while start > 0 && !matches!(bytes[start - 1], b' ' | b'\t' | b'"' | b'\'' | b'(' | b'<') {
         start -= 1;
@@ -389,7 +516,6 @@ fn extract_slash_comments_with_offset(
         }
 
         if in_backtick {
-            // Go raw backtick strings have no escape sequences; JS template literals do.
             if dialect != SlashDialect::Go && bytes[i] == b'\\' {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
                     line_no += 1;
@@ -414,7 +540,6 @@ fn extract_slash_comments_with_offset(
             continue;
         }
 
-        // Rust raw strings: `r#"..."#`, raw byte strings `br#"..."#`, raw C strings `cr#"..."#`.
         if dialect == SlashDialect::Rust && bytes[i] == b'r' && is_rust_raw_prefix(bytes, i) {
             let hashes = count_hashes(bytes, i + 1);
             if i + 1 + hashes < bytes.len() && bytes[i + 1 + hashes] == b'"' {
@@ -439,7 +564,7 @@ fn extract_slash_comments_with_offset(
                     if let Some(next_i) = skip_rust_char_literal(body, i) {
                         i = next_i;
                     } else {
-                        i += 1; // Lifetime like `'a` or `'static`.
+                        i += 1;
                     }
                 } else {
                     i = skip_quoted_single_line(bytes, i, b'\'', &mut line_no, &mut line_start);
@@ -452,7 +577,6 @@ fn extract_slash_comments_with_offset(
             }
             b'/' if dialect != SlashDialect::Css && i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
                 let mut start = i + 2;
-                // Skip doc-comment markers (`///` or `//!`).
                 if start < bytes.len() && matches!(bytes[start], b'/' | b'!') {
                     start += 1;
                 }
@@ -531,7 +655,6 @@ fn is_rust_raw_prefix(bytes: &[u8], r_idx: usize) -> bool {
     if !is_ident_byte(prev) {
         return true;
     }
-    // Allow `br#"..."#` and `cr#"..."#` when `b`/`c` is not part of a longer identifier.
     matches!(prev, b'b' | b'c') && (r_idx == 1 || !is_ident_byte(bytes[r_idx - 2]))
 }
 
@@ -594,7 +717,6 @@ fn scan_js_regex_literal(bytes: &[u8], start: usize) -> Option<usize> {
 fn extract_astro_comments(body: &str) -> Vec<CommentChunk<'_>> {
     let mut chunks = Vec::new();
 
-    // 1. Frontmatter `--- ... ---` (TypeScript/JavaScript comments).
     if let Some(after_open) = body
         .strip_prefix("---\n")
         .or_else(|| body.strip_prefix("---\r\n"))
@@ -642,7 +764,6 @@ fn extract_astro_tag_blocks<'a>(
     let mut pos = 0;
 
     while pos < bytes.len() {
-        // Skip HTML comments so `<script>` inside `<!-- ... -->` is ignored.
         if bytes[pos..].starts_with(b"<!--") {
             if let Some(end_rel) = find_bytes(&bytes[pos + 4..], b"-->") {
                 pos += 4 + end_rel + 3;
@@ -669,8 +790,6 @@ fn extract_astro_tag_blocks<'a>(
             continue;
         };
 
-        // Scan opening tag attributes respecting quoted strings so `>` inside attributes
-        // does not prematurely terminate the opening tag.
         let Some((gt_idx, self_closing)) = find_html_tag_close(bytes, pos + 1 + tag_name.len())
         else {
             break;
@@ -809,27 +928,31 @@ fn skip_quoted_single_line(
 }
 
 fn skip_rust_char_literal(body: &str, start: usize) -> Option<usize> {
-    let bytes = body.as_bytes();
-    if start + 2 >= bytes.len() {
+    let rest = &body[start + 1..];
+    let mut chars = rest.char_indices();
+    let (_, first) = chars.next()?;
+    if first == '\n' || first == '\r' || first == '\'' {
         return None;
     }
-    if bytes[start + 1] == b'\\' {
-        // Escaped char like `'\''`, `'\n'`, `'\x7f'`, `'\u{1234}'`.
-        let mut i = start + 2;
-        while i < bytes.len() && i < start + 12 && bytes[i] != b'\n' {
-            if bytes[i] == b'\'' {
-                return Some(i + 1);
+    if first == '\\' {
+        for (rel, ch) in chars {
+            if ch == '\n' || ch == '\r' {
+                return None;
             }
-            i += 1;
+            if ch == '\'' {
+                return Some(start + 1 + rel + 1);
+            }
+            if rel > 10 {
+                return None;
+            }
         }
-        return None;
-    }
-    // `body` is valid UTF-8 and `start + 1` immediately follows ASCII `'`.
-    let ch = body[start + 1..].chars().next()?;
-    let end = start + 1 + ch.len_utf8();
-    if bytes.get(end) == Some(&b'\'') {
-        Some(end + 1)
-    } else {
         None
+    } else {
+        let (rel, next) = chars.next()?;
+        if next == '\'' {
+            Some(start + 1 + rel + 1)
+        } else {
+            None
+        }
     }
 }

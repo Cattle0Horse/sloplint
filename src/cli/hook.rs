@@ -1,4 +1,5 @@
-//! Antigravity `Stop` lifecycle hook protocol handler.
+//! Antigravity `Stop` lifecycle hook protocol handler with loop guard, baseline & cache support,
+//! and agent-safe guidance (never suggesting interactive commands or weakening `.sloplint.toml`).
 
 use std::{
     collections::BTreeSet,
@@ -6,20 +7,33 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use serde::Deserialize;
+use serde_json::{Value, json};
+
 use crate::{
     config::load_config,
-    files::{GitScope, clean_lexical_path, collect_git_files, filter_git_paths, lint_file_batch},
-    json::{self, JsonValue},
-    lint::RuleId,
+    files::{
+        CacheRunConfig, GitScope, baseline::apply_configured_baseline, clean_lexical_path,
+        collect_git_files, filter_git_paths, lint_targets_cached,
+    },
 };
 
 use super::{
-    args::{HookArgs, HookHost},
+    args::{HookArgs, HookHost, VERSION},
     runner::{EXIT_ERROR, EXIT_OK},
 };
 
 const MAX_REPORTED_DIAGNOSTICS: usize = 20;
 const MAX_HOOK_STDIN_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StopEventPayload {
+    cwd: Option<String>,
+    #[serde(default)]
+    continuation_active: bool,
+    termination_reason: Option<String>,
+}
 
 pub(super) fn run_hook<R: Read, W: Write, E: Write>(
     args: &HookArgs,
@@ -32,9 +46,6 @@ pub(super) fn run_hook<R: Read, W: Write, E: Write>(
     match args.host {
         HookHost::Antigravity => {
             let response = if args.dry_run && !args.stdin {
-                // Dry-run defaults to a synthetic local Stop event without reading stdin so
-                // neither interactive terminals nor non-interactive shells with an open stdin
-                // pipe hang waiting for EOF; pass `--stdin` to dry-run a custom payload.
                 evaluate_antigravity_stop(default_cwd, true, &mut stderr)
             } else if !args.stdin && stdin_is_terminal {
                 let _ = writeln!(
@@ -64,9 +75,11 @@ pub(super) fn run_hook<R: Read, W: Write, E: Write>(
             };
 
             if args.dry_run {
-                let _ = write!(stdout, "{}", response.to_pretty_string());
-            } else {
-                let _ = writeln!(stdout, "{}", response.to_compact_string());
+                if let Ok(pretty) = serde_json::to_string_pretty(&response) {
+                    let _ = writeln!(stdout, "{pretty}");
+                }
+            } else if let Ok(compact) = serde_json::to_string(&response) {
+                let _ = writeln!(stdout, "{compact}");
             }
             EXIT_OK
         }
@@ -78,39 +91,36 @@ fn handle_antigravity_stop<E: Write>(
     default_cwd: &Path,
     dry_run: bool,
     stderr: &mut E,
-) -> JsonValue {
-    let trimmed = stdin_json.trim();
+) -> Value {
+    let trimmed = stdin_json
+        .strip_prefix('\u{FEFF}')
+        .unwrap_or(stdin_json)
+        .trim();
     if trimmed.is_empty() {
         if dry_run {
             let _ = writeln!(stderr, "sloplint hook dry-run: empty stdin, allowing stop");
         }
-        return empty_object();
+        return json!({});
     }
-    let payload = match json::parse(trimmed) {
+    let payload: StopEventPayload = match serde_json::from_str(trimmed) {
         Ok(val) => val,
         Err(err) => {
             let _ = writeln!(stderr, "sloplint hook: invalid JSON payload: {err}");
-            return empty_object();
+            return json!({});
         }
     };
 
-    // Guard against continuation loops: only ask the agent to fix once per user turn.
-    if payload
-        .get("continuationActive")
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(false)
-    {
+    if payload.continuation_active {
         if dry_run {
             let _ = writeln!(
                 stderr,
                 "sloplint hook dry-run: continuationActive=true, allowing stop"
             );
         }
-        return empty_object();
+        return json!({});
     }
 
-    // Only intercept clean turn completion (`NO_TOOL_CALL`), never errors or cancellations.
-    if let Some(reason) = payload.get("terminationReason").and_then(JsonValue::as_str)
+    if let Some(reason) = payload.termination_reason.as_deref()
         && reason != "NO_TOOL_CALL"
     {
         if dry_run {
@@ -119,12 +129,12 @@ fn handle_antigravity_stop<E: Write>(
                 "sloplint hook dry-run: terminationReason={reason}, allowing stop"
             );
         }
-        return empty_object();
+        return json!({});
     }
 
     let cwd = payload
-        .get("cwd")
-        .and_then(JsonValue::as_str)
+        .cwd
+        .as_deref()
         .filter(|s| !s.is_empty())
         .map(|raw| {
             let p = PathBuf::from(raw);
@@ -139,12 +149,12 @@ fn handle_antigravity_stop<E: Write>(
     evaluate_antigravity_stop(&cwd, dry_run, stderr)
 }
 
-fn evaluate_antigravity_stop<E: Write>(cwd: &Path, dry_run: bool, stderr: &mut E) -> JsonValue {
+fn evaluate_antigravity_stop<E: Write>(cwd: &Path, dry_run: bool, stderr: &mut E) -> Value {
     let loaded = match load_config(cwd, None, false) {
         Ok(cfg) => cfg,
         Err(err) => {
             let _ = writeln!(stderr, "sloplint hook: failed to load config: {err}");
-            return empty_object();
+            return json!({});
         }
     };
 
@@ -157,7 +167,7 @@ fn evaluate_antigravity_stop<E: Write>(cwd: &Path, dry_run: bool, stderr: &mut E
                     "sloplint hook dry-run: git collection failed: {err}"
                 );
             }
-            return empty_object();
+            return json!({});
         }
     };
     if git_files.rel_paths.is_empty() {
@@ -168,7 +178,7 @@ fn evaluate_antigravity_stop<E: Write>(cwd: &Path, dry_run: bool, stderr: &mut E
                 cwd.display()
             );
         }
-        return empty_object();
+        return json!({});
     }
 
     let discovery = match filter_git_paths(
@@ -182,7 +192,7 @@ fn evaluate_antigravity_stop<E: Write>(cwd: &Path, dry_run: bool, stderr: &mut E
         Ok(d) => d,
         Err(err) => {
             let _ = writeln!(stderr, "sloplint hook: failed to filter git paths: {err}");
-            return empty_object();
+            return json!({});
         }
     };
     if discovery.targets.is_empty() {
@@ -194,83 +204,100 @@ fn evaluate_antigravity_stop<E: Write>(cwd: &Path, dry_run: bool, stderr: &mut E
                 git_files.rel_paths.len()
             );
         }
-        return empty_object();
+        return json!({});
     }
 
-    let outcome = match lint_file_batch(
+    let outcome = match lint_targets_cached(
         cwd,
-        &loaded.project_root,
+        &loaded,
         &discovery.targets,
-        &loaded.config,
+        &CacheRunConfig {
+            enabled: true,
+            binary_version: VERSION,
+            only_rules: &[],
+            ignore_rules: &[],
+        },
     ) {
         Ok(out) => out,
         Err(err) => {
             let _ = writeln!(stderr, "sloplint hook: lint batch failed: {err}");
-            return empty_object();
+            return json!({});
         }
     };
+
+    let active = match apply_configured_baseline(
+        &loaded.project_root,
+        None,
+        loaded.config.baseline.as_deref(),
+        outcome.diagnostics,
+        Some(&outcome.checked_repo_paths),
+    ) {
+        Ok(filtered) => filtered.active,
+        Err(err) => {
+            let _ = writeln!(stderr, "sloplint hook: failed to load baseline: {err}");
+            return json!({});
+        }
+    };
+
+    let blocking: Vec<_> = active
+        .into_iter()
+        .filter(|item| loaded.config.fail_on.triggers(item.diagnostic.severity))
+        .collect();
 
     if dry_run {
         let _ = writeln!(
             stderr,
-            "sloplint hook dry-run: cwd={}, checked {} file(s), found {} issue(s)",
+            "sloplint hook dry-run: cwd={}, checked {} file(s), found {} blocking issue(s)",
             cwd.display(),
             outcome.checked_files,
-            outcome.diagnostics.len()
+            blocking.len()
         );
     }
 
-    if outcome.diagnostics.is_empty() {
-        return empty_object();
+    if blocking.is_empty() {
+        return json!({});
     }
 
     let mut lines = Vec::new();
     lines.push(format!(
-        "sloplint 在本次变更中发现 {} 处表达或注释问题，请先修复后再回复：",
-        outcome.diagnostics.len()
+        "sloplint found {} blocking issue(s) in changed files; please fix before finishing:",
+        blocking.len()
     ));
-    for item in outcome.diagnostics.iter().take(MAX_REPORTED_DIAGNOSTICS) {
+    for item in blocking.iter().take(MAX_REPORTED_DIAGNOSTICS) {
         lines.push(format!(
-            "- {}:{}:{} [{}] {}",
+            "- {}:{}:{} [{}] [{}] {}",
             item.path,
             item.diagnostic.line,
             item.diagnostic.col,
+            item.diagnostic.severity,
             item.diagnostic.rule,
             item.diagnostic.message
         ));
     }
-    if outcome.diagnostics.len() > MAX_REPORTED_DIAGNOSTICS {
+    if blocking.len() > MAX_REPORTED_DIAGNOSTICS {
         lines.push(format!(
-            "- 其余 {} 处可运行 `sloplint check --changed` 查看",
-            outcome.diagnostics.len() - MAX_REPORTED_DIAGNOSTICS
+            "- {} more issue(s); run `sloplint check --changed` to view all",
+            blocking.len() - MAX_REPORTED_DIAGNOSTICS
         ));
     }
 
-    let triggered_rules: BTreeSet<RuleId> = outcome
-        .diagnostics
+    let triggered_rules: BTreeSet<&str> = blocking
         .iter()
-        .map(|d| d.diagnostic.rule)
+        .map(|d| d.diagnostic.rule.as_str())
         .collect();
-    for rule in triggered_rules {
-        if let Some(hint) = loaded.config.effective_hint(rule) {
-            lines.push(hint.to_string());
+    for rule_id in triggered_rules {
+        if let Some(hint) = loaded.config.effective_agent_hint(rule_id) {
+            lines.push(format!("guidance({rule_id}): {hint}"));
         }
     }
 
-    JsonValue::Object(vec![
-        (
-            "decision".to_string(),
-            JsonValue::String("continue".to_string()),
-        ),
-        ("reason".to_string(), JsonValue::String(lines.join("\n"))),
-    ])
-}
-
-fn empty_object() -> JsonValue {
-    JsonValue::Object(Vec::new())
+    json!({
+        "decision": "continue",
+        "reason": lines.join("\n"),
+    })
 }
 
 fn emit_empty<W: Write>(stdout: &mut W) -> u8 {
     let _ = writeln!(stdout, "{{}}");
-    0
+    EXIT_OK
 }

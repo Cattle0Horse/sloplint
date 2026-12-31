@@ -1,4 +1,6 @@
 #:schema https://www.schemastore.org/prek.json
+# 本地 Git hooks 编排：pre-commit 按改动路径执行快速静态检查，pre-push 运行全套测试；
+# 增删工具或受检文件类型时须保持与 justfile 及 .github/workflows/ci.yml 对齐。
 
 default_install_hook_types = ["pre-commit", "pre-push"]
 default_stages = ["pre-commit"]
@@ -59,6 +61,13 @@ files = "^justfile$"
 pass_filenames = false
 
 [[repos.hooks]]
+id = "rumdl-format-check"
+name = "Check Markdown formatting with rumdl"
+entry = "mise exec -- rumdl fmt --check --deny-config-warnings"
+language = "system"
+files = "\\.md$"
+
+[[repos.hooks]]
 id = "rumdl-check"
 name = "Check Markdown files with rumdl"
 entry = "mise exec -- rumdl check --deny-config-warnings"
@@ -95,27 +104,35 @@ language = "system"
 files = "^\\.github/(workflows|actions)/.*\\.ya?ml$"
 
 [[repos.hooks]]
-id = "sloplint-self-check"
-name = "Self-check docs, comments, and .sloplint.toml with sloplint"
-entry = "cargo run --quiet --locked -- check"
+id = "sloplint-staged"
+name = "Check staged docs and comments with sloplint"
+entry = "cargo run --quiet --locked -- check --staged"
 language = "system"
-files = "(^\\.sloplint\\.toml$|^justfile$|\\.md$|\\.rs$|\\.toml$|\\.ya?ml$)"
+files = "(^justfile$|\\.md$|\\.rs$|\\.toml$|\\.ya?ml$)"
 pass_filenames = false
 
 [[repos.hooks]]
 id = "sloplint-config-check"
-name = "Validate .sloplint.toml and referenced terms-files against schema and known keys"
+name = "Validate .sloplint.toml, rule-files, and embedded rule examples against schema"
 entry = "cargo run --quiet --locked -- config check --require-schema"
 language = "system"
 files = "(^\\.sloplint\\.toml$|^schema/.*\\.json$)"
 pass_filenames = false
 
 [[repos.hooks]]
+id = "sloplint-config-all"
+name = "Re-check entire repo when .sloplint.toml changes"
+entry = "cargo run --quiet --locked -- check"
+language = "system"
+files = "^\\.sloplint\\.toml$"
+pass_filenames = false
+
+[[repos.hooks]]
 id = "repo-invariants"
-name = "Verify module boundaries, schema sync, justfile rules, and doc links"
+name = "Verify module boundaries, dependency whitelist, schema sync, justfile rules, and doc links"
 entry = "cargo test --locked --test repo_invariants"
 language = "system"
-files = "(^src/.*\\.rs$|^schema/.*\\.json$|^justfile$|^AGENTS\\.md$|^README\\.md$)"
+files = "(^Cargo\\.toml$|^src/.*\\.rs$|^tests/repo_invariants\\.rs$|^schema/.*\\.json$|^justfile$|^AGENTS\\.md$|^README\\.md$)"
 pass_filenames = false
 
 [[repos.hooks]]

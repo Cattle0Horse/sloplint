@@ -1,0 +1,104 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/Cattle0Horse/sloplint/main/schema/rules.schema.json",
+  "title": "sloplint external rule pack",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["rule"],
+  "properties": {
+    "rule": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/definitions/rule"
+      }
+    }
+  },
+  "definitions": {
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]*$",
+          "description": "Unique rule identifier (lowercase ASCII letters, digits, `-`, `_`)."
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["error", "warn", "off"],
+          "default": "error"
+        },
+        "scope": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "enum": ["prose", "inline-code", "heading", "comment", "raw"]
+          },
+          "default": ["prose", "comment"]
+        },
+        "at": {
+          "type": "string",
+          "enum": ["any", "line-start", "sentence-start", "paragraph-start", "paragraph-end"],
+          "default": "any"
+        },
+        "case-sensitive": {
+          "type": "boolean",
+          "default": true
+        },
+        "words": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "notes": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "sequence": {
+          "type": "array",
+          "minItems": 2,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "max-gap": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 32,
+          "description": "Maximum Unicode scalar characters allowed between consecutive sequence tokens."
+        },
+        "stop-at": {
+          "type": "string",
+          "enum": ["sentence", "clause", "line"],
+          "default": "sentence"
+        },
+        "allow-phrases": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "unless": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        },
+        "hint": {
+          "type": "string"
+        },
+        "agent-hint": {
+          "type": "string"
+        },
+        "bad": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "ok": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  }
+}

@@ -11,10 +11,11 @@ use std::{
 };
 
 use sloplint::{
-    RuleId, all_rules,
+    BuiltinRule, RULE_TABLE_KEYS, all_rules,
     cli::STARTER_CONFIG,
     config::{
-        SCHEMA_SECTION_KEYS, SCHEMA_TOP_KEYS, SCHEMA_TOP_TABLES, SCHEMA_URL, parse_config_str,
+        SCHEMA_OVERRIDE_KEYS, SCHEMA_SECTION_KEYS, SCHEMA_TOP_KEYS, SCHEMA_TOP_TABLES, SCHEMA_URL,
+        parse_config_str,
     },
 };
 
@@ -33,17 +34,6 @@ fn check_layer_violations(rel_path: &str, src: &str) -> Vec<String> {
             "crate::config",
             "crate::files",
             "crate::cli",
-            "crate::json",
-            "std::fs",
-            "std::process",
-            "std::env",
-        ]
-    } else if rel_path == "src/json.rs" {
-        &[
-            "crate::cli",
-            "crate::files",
-            "crate::config",
-            "crate::lint",
             "std::fs",
             "std::process",
             "std::env",
@@ -181,153 +171,19 @@ fn module_layering_and_pure_lint_boundary_hold_with_falsifier() {
 // 2. Schema <-> Parser <-> Catalog <-> Starter Config sync
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
-enum MiniJson {
-    Null,
-    Bool,
-    Number,
-    Str(String),
-    Arr(Vec<MiniJson>),
-    Obj(BTreeMap<String, MiniJson>),
-}
-
-impl MiniJson {
-    fn as_obj(&self) -> Option<&BTreeMap<String, MiniJson>> {
-        match self {
-            Self::Obj(map) => Some(map),
-            _ => None,
-        }
-    }
-
-    fn as_arr(&self) -> Option<&[MiniJson]> {
-        match self {
-            Self::Arr(items) => Some(items),
-            _ => None,
-        }
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-}
-
-fn parse_mini_json(src: &str) -> MiniJson {
-    fn skip_ws(b: &[u8], i: &mut usize) {
-        while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\r' | b'\n') {
-            *i += 1;
-        }
-    }
-    fn parse_str(s: &str, b: &[u8], i: &mut usize) -> String {
-        assert_eq!(b[*i], b'"');
-        *i += 1;
-        let mut out = String::new();
-        while *i < b.len() {
-            if b[*i] == b'"' {
-                *i += 1;
-                return out;
-            }
-            if b[*i] == b'\\' {
-                *i += 2;
-                out.push('?');
-                continue;
-            }
-            let ch = s[*i..].chars().next().unwrap();
-            out.push(ch);
-            *i += ch.len_utf8();
-        }
-        panic!("unterminated json string");
-    }
-    fn parse_val(s: &str, b: &[u8], i: &mut usize) -> MiniJson {
-        skip_ws(b, i);
-        match b[*i] {
-            b'{' => {
-                *i += 1;
-                let mut map = BTreeMap::new();
-                skip_ws(b, i);
-                if b[*i] == b'}' {
-                    *i += 1;
-                    return MiniJson::Obj(map);
-                }
-                loop {
-                    skip_ws(b, i);
-                    let k = parse_str(s, b, i);
-                    skip_ws(b, i);
-                    assert_eq!(b[*i], b':');
-                    *i += 1;
-                    let v = parse_val(s, b, i);
-                    map.insert(k, v);
-                    skip_ws(b, i);
-                    if b[*i] == b',' {
-                        *i += 1;
-                    } else {
-                        assert_eq!(b[*i], b'}');
-                        *i += 1;
-                        return MiniJson::Obj(map);
-                    }
-                }
-            }
-            b'[' => {
-                *i += 1;
-                let mut items = Vec::new();
-                skip_ws(b, i);
-                if b[*i] == b']' {
-                    *i += 1;
-                    return MiniJson::Arr(items);
-                }
-                loop {
-                    items.push(parse_val(s, b, i));
-                    skip_ws(b, i);
-                    if b[*i] == b',' {
-                        *i += 1;
-                    } else {
-                        assert_eq!(b[*i], b']');
-                        *i += 1;
-                        return MiniJson::Arr(items);
-                    }
-                }
-            }
-            b'"' => MiniJson::Str(parse_str(s, b, i)),
-            b't' => {
-                *i += 4;
-                MiniJson::Bool
-            }
-            b'f' => {
-                *i += 5;
-                MiniJson::Bool
-            }
-            b'n' => {
-                *i += 4;
-                MiniJson::Null
-            }
-            _ => {
-                while *i < b.len()
-                    && !matches!(b[*i], b',' | b']' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
-                {
-                    *i += 1;
-                }
-                MiniJson::Number
-            }
-        }
-    }
-    let mut i = 0;
-    parse_val(src, src.as_bytes(), &mut i)
-}
-
 #[test]
 fn schemas_parser_catalog_and_starter_config_stay_in_sync() {
     let root = repo_root();
 
-    // 1. Check `schema/sloplint.schema.json` matches parser constants 1-to-1.
+    // 1. Check `schema/sloplint.schema.json` top-level properties match parser constants 1-to-1.
     let schema_raw =
         fs::read_to_string(root.join("schema/sloplint.schema.json")).expect("read sloplint schema");
-    let schema = parse_mini_json(&schema_raw);
+    let schema: serde_json::Value =
+        serde_json::from_str(&schema_raw).expect("parse sloplint schema");
     let props = schema
-        .as_obj()
+        .as_object()
         .and_then(|o| o.get("properties"))
-        .and_then(MiniJson::as_obj)
+        .and_then(serde_json::Value::as_object)
         .expect("root properties");
 
     let actual_top: BTreeSet<&str> = props.keys().map(String::as_str).collect();
@@ -338,13 +194,13 @@ fn schemas_parser_catalog_and_starter_config_stay_in_sync() {
         "schema/sloplint.schema.json top-level properties drifted from src/config.rs"
     );
 
-    let mut all_schema_dotted_keys: BTreeSet<String> = BTreeSet::new();
+    // Fixed section keys (`suppressions`).
     for &(section, expected_keys) in SCHEMA_SECTION_KEYS {
         let sec_props = props
             .get(section)
-            .and_then(MiniJson::as_obj)
+            .and_then(serde_json::Value::as_object)
             .and_then(|o| o.get("properties"))
-            .and_then(MiniJson::as_obj)
+            .and_then(serde_json::Value::as_object)
             .unwrap_or_else(|| panic!("missing schema properties for section `{section}`"));
         let actual_keys: BTreeSet<&str> = sec_props.keys().map(String::as_str).collect();
         let expected_set: BTreeSet<&str> = expected_keys.iter().copied().collect();
@@ -352,56 +208,72 @@ fn schemas_parser_catalog_and_starter_config_stay_in_sync() {
             actual_keys, expected_set,
             "schema section `{section}` drifted from src/config.rs"
         );
-        for key in expected_keys {
-            all_schema_dotted_keys.insert(format!("{section}.{key}"));
-        }
     }
 
-    // Check `per-file-ignores` rule enum matches `RuleId::ALL_NAMES`.
-    let pfi_enum: BTreeSet<&str> = props
-        .get("per-file-ignores")
-        .and_then(MiniJson::as_obj)
-        .and_then(|o| o.get("additionalProperties"))
-        .and_then(MiniJson::as_obj)
-        .and_then(|o| o.get("items"))
-        .and_then(MiniJson::as_obj)
-        .and_then(|o| o.get("enum"))
-        .and_then(MiniJson::as_arr)
-        .expect("per-file-ignores rule enum")
-        .iter()
-        .filter_map(MiniJson::as_str)
-        .collect();
-    let expected_rules: BTreeSet<&str> = RuleId::ALL_NAMES.iter().copied().collect();
-    assert_eq!(pfi_enum, expected_rules);
+    // Built-in rule names in `[rules]` properties match `BuiltinRule::ALL_NAMES`.
+    let rules_props = props
+        .get("rules")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|o| o.get("properties"))
+        .and_then(serde_json::Value::as_object)
+        .expect("rules properties");
+    let actual_builtins: BTreeSet<&str> = rules_props.keys().map(String::as_str).collect();
+    let expected_builtins: BTreeSet<&str> = BuiltinRule::ALL_NAMES.iter().copied().collect();
+    assert_eq!(actual_builtins, expected_builtins);
 
-    // 2. Check `RULES_CATALOG` covers every RuleId and references only valid schema keys.
+    // `[override.<id>]` properties match `SCHEMA_OVERRIDE_KEYS`.
+    let override_props = props
+        .get("override")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|o| o.get("additionalProperties"))
+        .and_then(serde_json::Value::as_object)
+        .and_then(|o| o.get("properties"))
+        .and_then(serde_json::Value::as_object)
+        .expect("override properties");
+    let actual_overrides: BTreeSet<&str> = override_props.keys().map(String::as_str).collect();
+    let expected_overrides: BTreeSet<&str> = SCHEMA_OVERRIDE_KEYS.iter().copied().collect();
+    assert_eq!(actual_overrides, expected_overrides);
+
+    // 2. Check `RULES_CATALOG` covers every BuiltinRule and references valid keys.
     let catalog_ids: BTreeSet<&str> = all_rules().iter().map(|r| r.id.as_str()).collect();
-    assert_eq!(catalog_ids, expected_rules);
+    assert_eq!(catalog_ids, expected_builtins);
     for info in all_rules() {
         for &cfg_key in info.config_keys {
-            assert!(
-                all_schema_dotted_keys.contains(cfg_key),
-                "RULES_CATALOG key `{cfg_key}` for `{}` does not exist in schema/sloplint.schema.json",
-                info.id
-            );
+            if let Some(id) = cfg_key.strip_prefix("rules.") {
+                assert!(expected_builtins.contains(id), "unknown key `{cfg_key}`");
+            } else if let Some(rest) = cfg_key.strip_prefix("override.") {
+                let (_, field) = rest
+                    .split_once('.')
+                    .unwrap_or_else(|| panic!("malformed override key `{cfg_key}`"));
+                assert!(
+                    expected_overrides.contains(field),
+                    "unknown override field `{field}` in `{cfg_key}`"
+                );
+            } else {
+                panic!("unexpected config_key `{cfg_key}` in RULES_CATALOG");
+            }
         }
     }
 
-    // 3. Check `schema/terms.schema.json` properties stay `["terms", "words"]`.
-    let terms_schema_raw =
-        fs::read_to_string(root.join("schema/terms.schema.json")).expect("read terms schema");
-    let terms_schema = parse_mini_json(&terms_schema_raw);
-    let terms_props: BTreeSet<&str> = terms_schema
-        .as_obj()
+    // 3. Check `schema/rules.schema.json` rule definition keys match `RULE_TABLE_KEYS`.
+    let rules_schema_raw =
+        fs::read_to_string(root.join("schema/rules.schema.json")).expect("read rules schema");
+    let rules_schema: serde_json::Value =
+        serde_json::from_str(&rules_schema_raw).expect("parse rules schema");
+    let rule_def_props = rules_schema
+        .as_object()
+        .and_then(|o| o.get("definitions"))
+        .and_then(serde_json::Value::as_object)
+        .and_then(|o| o.get("rule"))
+        .and_then(serde_json::Value::as_object)
         .and_then(|o| o.get("properties"))
-        .and_then(MiniJson::as_obj)
-        .expect("terms schema properties")
-        .keys()
-        .map(String::as_str)
-        .collect();
+        .and_then(serde_json::Value::as_object)
+        .expect("rules schema rule properties");
+    let actual_rule_keys: BTreeSet<&str> = rule_def_props.keys().map(String::as_str).collect();
+    let expected_rule_keys: BTreeSet<&str> = RULE_TABLE_KEYS.iter().copied().collect();
     assert_eq!(
-        terms_props,
-        BTreeSet::from(["allow-phrases", "terms", "words"])
+        actual_rule_keys, expected_rule_keys,
+        "schema/rules.schema.json drifted from RULE_TABLE_KEYS"
     );
 
     // 4. Check `STARTER_CONFIG` declares SCHEMA_URL and parses cleanly.
@@ -416,29 +288,32 @@ fn schemas_parser_catalog_and_starter_config_stay_in_sync() {
 #[test]
 fn cargo_dependencies_stay_lean() {
     let raw = fs::read_to_string(repo_root().join("Cargo.toml")).expect("read Cargo.toml");
-    let mut in_deps = false;
-    let mut direct_deps = BTreeSet::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_deps = trimmed == "[dependencies]";
-            continue;
-        }
-        if in_deps
-            && !trimmed.is_empty()
-            && !trimmed.starts_with('#')
-            && let Some((name, _)) = trimmed.split_once('=')
-        {
-            direct_deps.insert(name.trim().to_string());
-        }
-    }
-    let expected: BTreeSet<String> = ["aho-corasick", "ignore", "lexopt"]
-        .into_iter()
-        .map(String::from)
+    let doc: toml::Value = toml::from_str(&raw).expect("parse Cargo.toml");
+    let direct_deps: BTreeSet<String> = doc
+        .get("dependencies")
+        .and_then(toml::Value::as_table)
+        .expect("dependencies table")
+        .keys()
+        .cloned()
         .collect();
+    let expected: BTreeSet<String> = [
+        "aho-corasick",
+        "clap",
+        "dirs",
+        "ignore",
+        "pulldown-cmark",
+        "serde",
+        "serde_json",
+        "sha2",
+        "toml",
+        "toml_edit",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     assert_eq!(
         direct_deps, expected,
-        "direct dependencies changed; review AGENTS.md lean-dependency constraint"
+        "direct dependencies changed; review AGENTS.md dependency constraint"
     );
 }
 
@@ -532,7 +407,6 @@ fn check_doc_references(
             continue;
         }
 
-        // Check backtick `just ...` invocations.
         let mut rest = raw;
         while let Some(open) = rest.find('`') {
             let after_open = &rest[open + 1..];
@@ -573,7 +447,6 @@ fn check_doc_references(
             rest = &after_open[close + 1..];
         }
 
-        // Check relative Markdown links `[text](target)`.
         let mut cursor = raw;
         while let Some(open) = cursor.find("](") {
             let after = &cursor[open + 2..];
@@ -637,7 +510,6 @@ fn justfile_discipline_and_doc_references_hold_with_falsifier() {
         }
     }
 
-    // Verify paired `format-*` / `format-*-check` and umbrella completeness.
     let fmt_subs: BTreeSet<String> = recipes
         .iter()
         .filter(|r| {
@@ -689,7 +561,6 @@ fn justfile_discipline_and_doc_references_hold_with_falsifier() {
         BTreeSet::from(["format-check".to_string(), "lint".to_string()])
     );
 
-    // Check doc references across root docs.
     let valid_recipes: BTreeSet<String> = recipe_map.keys().cloned().collect();
     let mut doc_errors = Vec::new();
     for rel in ["AGENTS.md", "README.md"] {
@@ -708,7 +579,6 @@ fn justfile_discipline_and_doc_references_hold_with_falsifier() {
         doc_errors.join("\n")
     );
 
-    // Falsifiers: prove unknown `just` recipes, drifted group enums, and broken links are caught.
     let fake_doc = root.join("AGENTS.md");
     assert!(
         !check_doc_references(

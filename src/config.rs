@@ -1,134 +1,212 @@
-//! Strict dependency-free `.sloplint.toml` configuration parser, validator, and term resolver.
+//! `.sloplint.toml` configuration parser (`serde` + `toml`), validator, and rule pack resolver.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     env, fs,
     path::{Path, PathBuf},
 };
 
 use ignore::overrides::OverrideBuilder;
+use serde::Deserialize;
 
 use crate::lint::{
-    BannedTerm, LintOptions, RuleId, parse_terms_dictionary,
-    terms::{
-        array_is_closed, parse_string_array, parse_term_assignment, parse_toml_key,
-        parse_toml_string, strip_toml_comment,
-    },
+    BuiltinRule, DeclarativeMatcher, DeclarativeRule, FailOn, RULE_SUPPRESSION_REASON,
+    RULE_UNUSED_SUPPRESSION, Severity, SuppressionPolicy, parse_rules_file,
+    rule_pack::{RawDeclarativeRule, format_did_you_mean},
+    test_declarative_rule,
 };
 
 pub const DEFAULT_CONFIG_FILE: &str = ".sloplint.toml";
+pub const DEFAULT_BASELINE_FILE: &str = ".sloplint-baseline.json";
 pub const SCHEMA_URL: &str =
     "https://raw.githubusercontent.com/Cattle0Horse/sloplint/main/schema/sloplint.schema.json";
 
 /// Canonical top-level keys accepted in `.sloplint.toml` (locked in sync with JSON Schema).
 #[doc(hidden)]
-pub const SCHEMA_TOP_KEYS: &[&str] = &["include", "exclude", "skip-archived-decisions"];
+pub const SCHEMA_TOP_KEYS: &[&str] = &[
+    "include",
+    "exclude",
+    "baseline",
+    "cache",
+    "fail-on",
+    "rule-files",
+];
 
 /// Canonical top-level table sections accepted in `.sloplint.toml` (locked in sync with JSON Schema).
 #[doc(hidden)]
 pub const SCHEMA_TOP_TABLES: &[&str] = &[
+    "suppressions",
     "rules",
-    "zh-slash",
-    "banned-terms",
-    "list-semicolons",
-    "forbid-cjk-comments",
+    "override",
     "per-file-ignores",
+    "rule",
 ];
 
-/// Canonical section headers (including nested tables) accepted in `.sloplint.toml`.
+/// Canonical fixed keys inside non-map top-level table sections (locked in sync with JSON Schema).
 #[doc(hidden)]
-pub const SCHEMA_ALL_TABLES: &[&str] = &[
-    "rules",
-    "zh-slash",
-    "banned-terms",
-    "banned-terms.terms",
-    "list-semicolons",
-    "forbid-cjk-comments",
-    "per-file-ignores",
-];
+pub const SCHEMA_SECTION_KEYS: &[(&str, &[&str])] = &[(
+    "suppressions",
+    &["require-reason", "unused", "hotspot-threshold"],
+)];
 
-/// Canonical fixed keys inside each non-map table section (locked in sync with JSON Schema).
+/// Canonical keys accepted inside `[override.<rule-id>]` (locked in sync with JSON Schema).
 #[doc(hidden)]
-pub const SCHEMA_SECTION_KEYS: &[(&str, &[&str])] = &[
-    (
-        "rules",
-        &[
-            "zh-slash",
-            "zh-slash-mixed",
-            "banned-terms",
-            "list-semicolons",
-            "forbid-cjk-comments",
-        ],
-    ),
-    ("zh-slash", &["allow", "hint"]),
-    (
-        "banned-terms",
-        &[
-            "terms-files",
-            "words",
-            "allow-terms",
-            "allow-phrases",
-            "hint",
-            "terms",
-        ],
-    ),
-    ("list-semicolons", &["max", "hint"]),
-    ("forbid-cjk-comments", &["paths", "hint"]),
+pub const SCHEMA_OVERRIDE_KEYS: &[&str] = &[
+    "mixed",
+    "allow",
+    "max",
+    "paths",
+    "allow-words",
+    "allow-phrases",
+    "unless",
+    "hint",
+    "agent-hint",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Config {
-    pub include: Vec<String>,
-    pub exclude: Vec<String>,
-    pub skip_archived_decisions: bool,
-    pub rules: RulesConfig,
-    pub zh_slash: ZhSlashConfig,
-    pub banned_terms: BannedTermsConfig,
-    pub list_semicolons: ListSemicolonsConfig,
-    pub forbid_cjk_comments: ForbidCjkCommentsConfig,
-    /// Per-file rule suppressions: `(relative_glob, ignored_rules)`.
-    pub per_file_ignores: Vec<(String, Vec<RuleId>)>,
-    /// Merged banned terms resolved from `terms-files`, `words`, inline `terms`, minus `allow-terms`.
-    pub resolved_banned_terms: Vec<BannedTerm>,
-    /// Merged superstring allow-phrases resolved from `terms-files` and `banned-terms.allow-phrases`.
-    pub resolved_allow_phrases: Vec<String>,
+pub struct BuiltinSeverities {
+    pub zh_slash: Severity,
+    pub list_semicolons: Severity,
+    pub forbid_cjk_comments: Severity,
+    pub chat_artifacts: Severity,
+    pub elision_comments: Severity,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RulesConfig {
-    pub zh_slash: bool,
-    pub zh_slash_mixed: bool,
-    pub banned_terms: bool,
-    pub list_semicolons: bool,
-    pub forbid_cjk_comments: bool,
+impl Default for BuiltinSeverities {
+    fn default() -> Self {
+        Self {
+            zh_slash: BuiltinRule::ZhSlash.default_severity(),
+            list_semicolons: BuiltinRule::ListSemicolons.default_severity(),
+            forbid_cjk_comments: BuiltinRule::ForbidCjkComments.default_severity(),
+            chat_artifacts: BuiltinRule::ChatArtifacts.default_severity(),
+            elision_comments: BuiltinRule::ElisionComments.default_severity(),
+        }
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ZhSlashConfig {
+impl BuiltinSeverities {
+    pub fn get(&self, rule: BuiltinRule) -> Severity {
+        match rule {
+            BuiltinRule::ZhSlash => self.zh_slash,
+            BuiltinRule::ListSemicolons => self.list_semicolons,
+            BuiltinRule::ForbidCjkComments => self.forbid_cjk_comments,
+            BuiltinRule::ChatArtifacts => self.chat_artifacts,
+            BuiltinRule::ElisionComments => self.elision_comments,
+        }
+    }
+
+    pub fn set(&mut self, rule: BuiltinRule, severity: Severity) {
+        match rule {
+            BuiltinRule::ZhSlash => self.zh_slash = severity,
+            BuiltinRule::ListSemicolons => self.list_semicolons = severity,
+            BuiltinRule::ForbidCjkComments => self.forbid_cjk_comments = severity,
+            BuiltinRule::ChatArtifacts => self.chat_artifacts = severity,
+            BuiltinRule::ElisionComments => self.elision_comments = severity,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct RuleOverride {
+    pub mixed: Option<bool>,
+    #[serde(default)]
     pub allow: Vec<String>,
+    pub max: Option<usize>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub allow_words: Vec<String>,
+    #[serde(default)]
+    pub allow_phrases: Vec<String>,
+    #[serde(default)]
+    pub unless: Vec<String>,
     pub hint: Option<String>,
+    pub agent_hint: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct BannedTermsConfig {
-    pub terms_files: Vec<String>,
-    pub words: Vec<String>,
-    pub allow_terms: Vec<String>,
-    pub allow_phrases: Vec<String>,
-    pub hint: Option<String>,
-    pub terms: Vec<BannedTerm>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZhSlashConfig {
+    pub mixed: bool,
+    pub allow: Vec<String>,
+}
+
+impl Default for ZhSlashConfig {
+    fn default() -> Self {
+        Self {
+            mixed: true,
+            allow: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListSemicolonsConfig {
     pub max: usize,
-    pub hint: Option<String>,
+}
+
+impl Default for ListSemicolonsConfig {
+    fn default() -> Self {
+        Self { max: 2 }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ForbidCjkCommentsConfig {
     pub paths: Vec<String>,
-    pub hint: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct RawConfig {
+    #[serde(default)]
+    include: Vec<String>,
+    #[serde(default)]
+    exclude: Vec<String>,
+    baseline: Option<String>,
+    #[serde(default = "default_true")]
+    cache: bool,
+    #[serde(default = "default_fail_on")]
+    fail_on: FailOn,
+    #[serde(default)]
+    rule_files: Vec<String>,
+    #[serde(default)]
+    suppressions: SuppressionPolicy,
+    #[serde(default)]
+    rules: BTreeMap<String, Severity>,
+    #[serde(default, rename = "override")]
+    overrides: BTreeMap<String, RuleOverride>,
+    #[serde(default)]
+    per_file_ignores: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    rule: Vec<RawDeclarativeRule>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_fail_on() -> FailOn {
+    FailOn::Error
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+    pub baseline: Option<String>,
+    pub cache: bool,
+    pub fail_on: FailOn,
+    pub rule_files: Vec<String>,
+    pub suppressions: SuppressionPolicy,
+    pub builtins: BuiltinSeverities,
+    pub zh_slash: ZhSlashConfig,
+    pub list_semicolons: ListSemicolonsConfig,
+    pub forbid_cjk_comments: ForbidCjkCommentsConfig,
+    pub per_file_ignores: Vec<(String, Vec<String>)>,
+    pub resolved_rules: Vec<DeclarativeRule>,
+    pub custom_hints: BTreeMap<String, String>,
+    pub custom_agent_hints: BTreeMap<String, String>,
 }
 
 impl Default for Config {
@@ -136,89 +214,191 @@ impl Default for Config {
         Self {
             include: Vec::new(),
             exclude: Vec::new(),
-            skip_archived_decisions: true,
-            rules: RulesConfig {
-                zh_slash: true,
-                zh_slash_mixed: true,
-                banned_terms: true,
-                list_semicolons: true,
-                forbid_cjk_comments: false,
-            },
+            baseline: None,
+            cache: true,
+            fail_on: FailOn::Error,
+            rule_files: Vec::new(),
+            suppressions: SuppressionPolicy::default(),
+            builtins: BuiltinSeverities::default(),
             zh_slash: ZhSlashConfig::default(),
-            banned_terms: BannedTermsConfig::default(),
-            list_semicolons: ListSemicolonsConfig { max: 2, hint: None },
+            list_semicolons: ListSemicolonsConfig::default(),
             forbid_cjk_comments: ForbidCjkCommentsConfig::default(),
             per_file_ignores: Vec::new(),
-            resolved_banned_terms: Vec::new(),
-            resolved_allow_phrases: Vec::new(),
+            resolved_rules: Vec::new(),
+            custom_hints: BTreeMap::new(),
+            custom_agent_hints: BTreeMap::new(),
         }
     }
 }
 
+/// Intermediate result of deserializing `.sloplint.toml` before external `rule-files`,
+/// `[rules]`, and `[override.*]` are resolved into the finalized `Config`.
+struct ParsedConfig {
+    config: Config,
+    inline_rules: Vec<DeclarativeRule>,
+    raw_rule_severities: BTreeMap<String, Severity>,
+    raw_overrides: BTreeMap<String, RuleOverride>,
+}
+
 impl Config {
-    pub fn to_lint_options(&self, forbid_cjk_for_file: bool) -> LintOptions {
-        LintOptions {
-            zh_slash: self.rules.zh_slash,
-            zh_slash_mixed: self.rules.zh_slash_mixed,
-            zh_slash_allow: self.zh_slash.allow.clone(),
-            banned_terms: self.rules.banned_terms,
-            banned_terms_list: self.resolved_banned_terms.clone(),
-            banned_terms_allow_phrases: self.resolved_allow_phrases.clone(),
-            list_semicolons: self.rules.list_semicolons,
-            list_semicolons_max: self.list_semicolons.max,
-            forbid_cjk_comments: forbid_cjk_for_file,
-            skip_archived_decisions: self.skip_archived_decisions,
+    pub fn all_known_rule_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = BuiltinRule::ALL_NAMES
+            .iter()
+            .map(|&s| s.to_string())
+            .collect();
+        ids.push(RULE_SUPPRESSION_REASON.to_string());
+        ids.push(RULE_UNUSED_SUPPRESSION.to_string());
+        for rule in &self.resolved_rules {
+            ids.push(rule.id.clone());
         }
+        ids
     }
 
-    /// Returns the effective false-positive hint for `rule`:
-    /// custom non-empty override when configured, `None` when explicitly set to `""`,
-    /// or the built-in default hint when omitted.
+    pub fn is_known_rule(&self, id: &str) -> bool {
+        BuiltinRule::parse(id).is_some()
+            || id == RULE_SUPPRESSION_REASON
+            || id == RULE_UNUSED_SUPPRESSION
+            || self.resolved_rules.iter().any(|r| r.id == id)
+    }
+
     #[must_use]
-    pub fn effective_hint(&self, rule: RuleId) -> Option<&str> {
-        let configured = match rule {
-            RuleId::ZhSlash => self.zh_slash.hint.as_deref(),
-            RuleId::BannedTerms => self.banned_terms.hint.as_deref(),
-            RuleId::ListSemicolons => self.list_semicolons.hint.as_deref(),
-            RuleId::ForbidCjkComments => self.forbid_cjk_comments.hint.as_deref(),
-        };
-        match configured {
-            Some(raw) if raw.trim().is_empty() => None,
-            Some(custom) => Some(custom),
-            None => Some(rule.false_positive_hint()),
+    pub fn effective_human_hint(&self, rule_id: &str) -> Option<String> {
+        if let Some(configured) = self.custom_hints.get(rule_id) {
+            return (!configured.trim().is_empty()).then(|| configured.clone());
         }
+        if let Some(builtin) = BuiltinRule::parse(rule_id) {
+            return Some(builtin.human_hint().to_string());
+        }
+        if rule_id == RULE_SUPPRESSION_REASON {
+            return Some(
+                "Add a reason after `:` in the inline suppression (e.g. `sloplint-ignore[id]: business term`), or set `suppressions.require-reason = false`."
+                    .to_string(),
+            );
+        }
+        if rule_id == RULE_UNUSED_SUPPRESSION {
+            return Some(
+                "Remove stale inline suppressions that no longer match any diagnostic.".to_string(),
+            );
+        }
+        Some(format!(
+            "If `{rule_id}` is a false positive: run `sloplint tune`, or configure `[override.{rule_id}]` in `.sloplint.toml`."
+        ))
     }
 
-    pub fn apply_rule_filters(&mut self, only: &[RuleId], ignored: &[RuleId]) {
-        if !only.is_empty() {
-            self.rules.zh_slash = only.contains(&RuleId::ZhSlash);
-            self.rules.banned_terms = only.contains(&RuleId::BannedTerms);
-            self.rules.list_semicolons = only.contains(&RuleId::ListSemicolons);
-            self.rules.forbid_cjk_comments = only.contains(&RuleId::ForbidCjkComments);
+    #[must_use]
+    pub fn effective_agent_hint(&self, rule_id: &str) -> Option<String> {
+        if let Some(configured) = self.custom_agent_hints.get(rule_id) {
+            return (!configured.trim().is_empty()).then(|| configured.clone());
         }
-        for rule in ignored {
-            match rule {
-                RuleId::ZhSlash => self.rules.zh_slash = false,
-                RuleId::BannedTerms => self.rules.banned_terms = false,
-                RuleId::ListSemicolons => self.rules.list_semicolons = false,
-                RuleId::ForbidCjkComments => self.rules.forbid_cjk_comments = false,
+        if let Some(builtin) = BuiltinRule::parse(rule_id) {
+            return Some(builtin.agent_hint().to_string());
+        }
+        if rule_id == RULE_SUPPRESSION_REASON {
+            return Some(
+                "Append a concrete reason after `:` to the inline suppression, or fix the underlying text instead of suppressing."
+                    .to_string(),
+            );
+        }
+        if rule_id == RULE_UNUSED_SUPPRESSION {
+            return Some(
+                "Delete the unused inline suppression comment so no stale directives remain."
+                    .to_string(),
+            );
+        }
+        let base_boundary = format!(
+            "Prefer rewriting the flagged text for `{rule_id}`. Only for unavoidable domain terms, add a reasoned inline ignore (e.g. `sloplint-ignore[{rule_id}]: <reason>`) and mention repo-level allowlist suggestions in your reply; do not weaken `.sloplint.toml`."
+        );
+        if let Some(custom) = self.custom_hints.get(rule_id)
+            && !custom.trim().is_empty()
+            && !custom.contains("sloplint tune")
+        {
+            return Some(format!("{custom} ({base_boundary})"));
+        }
+        Some(base_boundary)
+    }
+
+    pub fn apply_rule_filters(
+        &mut self,
+        only: &[String],
+        ignored: &[String],
+    ) -> Result<(), String> {
+        let known = self.all_known_rule_ids();
+        let known_refs: Vec<&str> = known.iter().map(String::as_str).collect();
+        for id in only.iter().chain(ignored.iter()) {
+            if !self.is_known_rule(id) {
+                let hint = format_did_you_mean(id, &known_refs);
+                return Err(format!(
+                    "unknown rule `{id}`{hint} (run `sloplint rules` to list active rule IDs)"
+                ));
             }
         }
+
+        if !only.is_empty() {
+            for &builtin in BuiltinRule::ALL {
+                if !only.iter().any(|id| id == builtin.as_str()) {
+                    self.builtins.set(builtin, Severity::Off);
+                } else if !self.builtins.get(builtin).is_enabled() {
+                    self.builtins.set(builtin, Severity::Error);
+                }
+            }
+            for rule in &mut self.resolved_rules {
+                if !only.iter().any(|id| id == &rule.id) {
+                    rule.severity = Severity::Off;
+                } else if !rule.severity.is_enabled() {
+                    rule.severity = Severity::Error;
+                }
+            }
+            if !only.iter().any(|id| id == RULE_SUPPRESSION_REASON) {
+                self.suppressions.require_reason = false;
+            }
+            if !only.iter().any(|id| id == RULE_UNUSED_SUPPRESSION) {
+                self.suppressions.unused = Severity::Off;
+            }
+        }
+
+        for id in ignored {
+            if let Some(builtin) = BuiltinRule::parse(id) {
+                self.builtins.set(builtin, Severity::Off);
+            } else if id == RULE_SUPPRESSION_REASON {
+                self.suppressions.require_reason = false;
+            } else if id == RULE_UNUSED_SUPPRESSION {
+                self.suppressions.unused = Severity::Off;
+            } else if let Some(rule) = self.resolved_rules.iter_mut().find(|r| &r.id == id) {
+                rule.severity = Severity::Off;
+            }
+        }
+
+        Ok(())
     }
 
-    /// Resolves `terms-files` (resolved relative to `base_dir`, following symlinks),
-    /// `words`, inline `terms`, and `allow-phrases` while applying `allow-terms` exemptions
-    /// in linear time. Later entries override earlier notes.
-    pub fn resolve_banned_terms(&mut self, base_dir: &Path) -> Result<(), String> {
-        let mut merged: Vec<BannedTerm> = Vec::new();
-        let mut index_by_term: HashMap<String, usize> = HashMap::new();
-        let mut merged_phrases: Vec<String> = Vec::new();
-        let mut seen_phrases: HashSet<String> = HashSet::new();
+    pub fn validate_rule_examples(&self) -> Result<usize, Vec<String>> {
+        let mut checked = 0usize;
+        let mut failures = Vec::new();
+        for rule in &self.resolved_rules {
+            let count = rule.bad.len() + rule.ok.len();
+            if count == 0 {
+                continue;
+            }
+            checked += count;
+            failures.extend(test_declarative_rule(rule));
+        }
+        if failures.is_empty() {
+            Ok(checked)
+        } else {
+            Err(failures)
+        }
+    }
+}
 
-        for raw_path in &self.banned_terms.terms_files {
+impl ParsedConfig {
+    fn resolve_rules(self, base_dir: &Path) -> Result<(Config, Vec<(String, String)>), String> {
+        let mut external_rules = Vec::new();
+        let mut loaded_sources = Vec::new();
+
+        for raw_path in &self.config.rule_files {
             let trimmed = raw_path.trim();
             if trimmed.is_empty() {
-                return Err("banned-terms.terms-files cannot contain empty paths".to_string());
+                return Err("`rule-files` cannot contain empty paths".to_string());
             }
             let file_path = Path::new(trimmed);
             let full_path = if file_path.is_absolute() {
@@ -226,90 +406,225 @@ impl Config {
             } else {
                 base_dir.join(file_path)
             };
-            let raw = fs::read_to_string(&full_path).map_err(|err| {
-                format!("failed to read banned-terms.terms-files entry `{raw_path}`: {err}")
-            })?;
-            let dict = parse_terms_dictionary(&raw)
-                .map_err(|err| format!("invalid terms file `{raw_path}`: {err}"))?;
-            for entry in dict.terms {
-                upsert_term(&mut merged, &mut index_by_term, entry, true);
+            let raw = fs::read_to_string(&full_path)
+                .map_err(|err| format!("failed to read `rule-files` entry `{raw_path}`: {err}"))?;
+            let parsed = parse_rules_file(&raw)
+                .map_err(|err| format!("invalid rules file `{raw_path}`: {err}"))?;
+            loaded_sources.push((raw_path.clone(), raw));
+            external_rules.extend(parsed);
+        }
+
+        let config = self.finalize(external_rules)?;
+        Ok((config, loaded_sources))
+    }
+
+    fn finalize(mut self, external_rules: Vec<DeclarativeRule>) -> Result<Config, String> {
+        let mut combined: Vec<DeclarativeRule> = Vec::new();
+        let mut id_to_idx: HashMap<String, usize> = HashMap::new();
+
+        for rule in external_rules.into_iter().chain(self.inline_rules) {
+            if BuiltinRule::parse(&rule.id).is_some()
+                || rule.id == RULE_SUPPRESSION_REASON
+                || rule.id == RULE_UNUSED_SUPPRESSION
+            {
+                return Err(format!(
+                    "custom rule id `{}` conflicts with a built-in rule ID",
+                    rule.id
+                ));
             }
-            for phrase in dict.allow_phrases {
-                if seen_phrases.insert(phrase.clone()) {
-                    merged_phrases.push(phrase);
+            if id_to_idx.contains_key(&rule.id) {
+                return Err(format!(
+                    "duplicate custom rule id `{}` (rule IDs must be unique across rule-files and inline rules)",
+                    rule.id
+                ));
+            }
+            let idx = combined.len();
+            id_to_idx.insert(rule.id.clone(), idx);
+            combined.push(rule);
+        }
+
+        for rule in &combined {
+            if let Some(ref hint) = rule.hint {
+                self.config
+                    .custom_hints
+                    .insert(rule.id.clone(), hint.clone());
+            }
+            if let Some(ref ah) = rule.agent_hint {
+                self.config
+                    .custom_agent_hints
+                    .insert(rule.id.clone(), ah.clone());
+            }
+        }
+
+        let mut all_ids_owned: Vec<String> = BuiltinRule::ALL_NAMES
+            .iter()
+            .map(|&s| s.to_string())
+            .collect();
+        for rule in &combined {
+            all_ids_owned.push(rule.id.clone());
+        }
+        let all_ids: Vec<&str> = all_ids_owned.iter().map(String::as_str).collect();
+
+        for (id, severity) in self.raw_rule_severities {
+            if let Some(builtin) = BuiltinRule::parse(&id) {
+                self.config.builtins.set(builtin, severity);
+            } else if let Some(&idx) = id_to_idx.get(&id) {
+                combined[idx].severity = severity;
+            } else {
+                let hint = format_did_you_mean(&id, &all_ids);
+                return Err(format!("unknown rule `{id}` in `[rules]`{hint}"));
+            }
+        }
+
+        for (id, ov) in self.raw_overrides {
+            if ov.allow.iter().any(String::is_empty)
+                || ov.allow_words.iter().any(String::is_empty)
+                || ov.allow_phrases.iter().any(String::is_empty)
+                || ov.unless.iter().any(String::is_empty)
+            {
+                return Err(format!(
+                    "`[override.{id}]` arrays cannot contain empty strings"
+                ));
+            }
+
+            if let Some(hint) = ov.hint {
+                self.config.custom_hints.insert(id.clone(), hint);
+            }
+            if let Some(ah) = ov.agent_hint {
+                self.config.custom_agent_hints.insert(id.clone(), ah);
+            }
+
+            if let Some(builtin) = BuiltinRule::parse(&id) {
+                if !ov.allow_words.is_empty()
+                    || !ov.allow_phrases.is_empty()
+                    || !ov.unless.is_empty()
+                {
+                    return Err(format!(
+                        "`[override.{id}]` cannot use declarative rule keys (`allow-words`, `allow-phrases`, `unless`)"
+                    ));
+                }
+                match builtin {
+                    BuiltinRule::ZhSlash => {
+                        if ov.max.is_some() || !ov.paths.is_empty() {
+                            return Err(
+                                "`[override.zh-slash]` only accepts `mixed`, `allow`, `hint`, and `agent-hint`"
+                                    .to_string(),
+                            );
+                        }
+                        if let Some(mixed) = ov.mixed {
+                            self.config.zh_slash.mixed = mixed;
+                        }
+                        if !ov.allow.is_empty() {
+                            self.config.zh_slash.allow = ov.allow;
+                        }
+                    }
+                    BuiltinRule::ListSemicolons => {
+                        if ov.mixed.is_some() || !ov.allow.is_empty() || !ov.paths.is_empty() {
+                            return Err(
+                                "`[override.list-semicolons]` only accepts `max`, `hint`, and `agent-hint`"
+                                    .to_string(),
+                            );
+                        }
+                        if let Some(max) = ov.max {
+                            self.config.list_semicolons.max = max;
+                        }
+                    }
+                    BuiltinRule::ForbidCjkComments => {
+                        if ov.mixed.is_some() || !ov.allow.is_empty() || ov.max.is_some() {
+                            return Err(
+                                "`[override.forbid-cjk-comments]` only accepts `paths`, `hint`, and `agent-hint`"
+                                    .to_string(),
+                            );
+                        }
+                        if !ov.paths.is_empty() {
+                            self.config.forbid_cjk_comments.paths = ov.paths;
+                        }
+                    }
+                    BuiltinRule::ChatArtifacts | BuiltinRule::ElisionComments => {
+                        if ov.mixed.is_some()
+                            || !ov.allow.is_empty()
+                            || ov.max.is_some()
+                            || !ov.paths.is_empty()
+                        {
+                            return Err(format!(
+                                "`[override.{id}]` only accepts `hint` and `agent-hint`"
+                            ));
+                        }
+                    }
+                }
+            } else if let Some(&idx) = id_to_idx.get(&id) {
+                if ov.mixed.is_some()
+                    || !ov.allow.is_empty()
+                    || ov.max.is_some()
+                    || !ov.paths.is_empty()
+                {
+                    return Err(format!(
+                        "`[override.{id}]` uses built-in option keys (`mixed`, `allow`, `max`, or `paths`) on a custom rule"
+                    ));
+                }
+                let rule = &mut combined[idx];
+                if !ov.allow_words.is_empty() {
+                    match &mut rule.matcher {
+                        DeclarativeMatcher::Words { entries, .. } => {
+                            let removed: HashSet<&str> =
+                                ov.allow_words.iter().map(String::as_str).collect();
+                            entries.retain(|e| !removed.contains(e.term.as_str()));
+                        }
+                        DeclarativeMatcher::Sequence { .. } => {
+                            return Err(format!(
+                                "`[override.{id}].allow-words` is only valid for `words` rules, not `sequence` rules"
+                            ));
+                        }
+                    }
+                }
+                for phrase in ov.allow_phrases {
+                    if !rule.allow_phrases.contains(&phrase) {
+                        rule.allow_phrases.push(phrase);
+                    }
+                }
+                for cond in ov.unless {
+                    if !rule.unless.contains(&cond) {
+                        rule.unless.push(cond);
+                    }
+                }
+            } else {
+                let hint = format_did_you_mean(&id, &all_ids);
+                return Err(format!("unknown rule `{id}` in `[override.{id}]`{hint}"));
+            }
+        }
+
+        let mut pfi_candidates = all_ids;
+        pfi_candidates.push(RULE_SUPPRESSION_REASON);
+        pfi_candidates.push(RULE_UNUSED_SUPPRESSION);
+        for (_, rules) in &self.config.per_file_ignores {
+            for rule_id in rules {
+                if rule_id == "*" {
+                    continue;
+                }
+                if !pfi_candidates.iter().any(|&known| known == rule_id) {
+                    let hint = format_did_you_mean(rule_id, &pfi_candidates);
+                    return Err(format!(
+                        "unknown rule `{rule_id}` in `[per-file-ignores]`{hint}"
+                    ));
                 }
             }
         }
 
-        for word in &self.banned_terms.words {
-            upsert_term(
-                &mut merged,
-                &mut index_by_term,
-                BannedTerm {
-                    term: word.clone(),
-                    note: None,
-                },
-                false,
-            );
-        }
-
-        for entry in &self.banned_terms.terms {
-            upsert_term(&mut merged, &mut index_by_term, entry.clone(), true);
-        }
-
-        for phrase in &self.banned_terms.allow_phrases {
-            if seen_phrases.insert(phrase.clone()) {
-                merged_phrases.push(phrase.clone());
-            }
-        }
-
-        if !self.banned_terms.allow_terms.is_empty() {
-            let allowed: HashSet<&str> = self
-                .banned_terms
-                .allow_terms
-                .iter()
-                .map(String::as_str)
-                .collect();
-            merged.retain(|entry| !allowed.contains(entry.term.as_str()));
-        }
-
-        self.resolved_banned_terms = merged;
-        self.resolved_allow_phrases = merged_phrases;
-        Ok(())
-    }
-}
-
-fn upsert_term(
-    merged: &mut Vec<BannedTerm>,
-    index_by_term: &mut HashMap<String, usize>,
-    entry: BannedTerm,
-    overwrite_note: bool,
-) {
-    if let Some(&pos) = index_by_term.get(&entry.term) {
-        if overwrite_note {
-            merged[pos].note = entry.note;
-        }
-    } else {
-        let pos = merged.len();
-        index_by_term.insert(entry.term.clone(), pos);
-        merged.push(entry);
+        self.config.resolved_rules = combined;
+        Ok(self.config)
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct LoadedConfig {
     pub path: Option<PathBuf>,
-    /// Root directory against which relative config globs (`include`, `exclude`,
-    /// `forbid-cjk-comments.paths`, `per-file-ignores`) are evaluated.
     pub project_root: PathBuf,
     pub is_user_fallback: bool,
     pub has_schema_header: bool,
+    pub fingerprint_inputs: Vec<(String, String)>,
     pub config: Config,
 }
 
-/// Discovers `.sloplint.toml` by walking upward from `cwd` (stopping after the `.git`
-/// repo root and before `$HOME`), falling back to user-level config only when no
-/// project config exists (project config completely shadows user config, never merges).
 pub fn load_config(
     cwd: &Path,
     explicit_path: Option<&Path>,
@@ -321,6 +636,7 @@ pub fn load_config(
             project_root: cwd.to_path_buf(),
             is_user_fallback: false,
             has_schema_header: false,
+            fingerprint_inputs: vec![("(no-config)".to_string(), String::new())],
             config: Config::default(),
         });
     }
@@ -362,6 +678,7 @@ pub fn load_config(
                     project_root: cwd.to_path_buf(),
                     is_user_fallback: false,
                     has_schema_header: false,
+                    fingerprint_inputs: vec![("(defaults)".to_string(), String::new())],
                     config: Config::default(),
                 });
             }
@@ -374,37 +691,106 @@ pub fn load_config(
         .lines()
         .take(5)
         .any(|line| line.trim_start().starts_with("#:schema "));
-    let mut config =
-        parse_config_str(&content).map_err(|err| format!("{}: {err}", path.display()))?;
-    validate_config_globs(&project_root, &config)
-        .map_err(|err| format!("{}: {err}", path.display()))?;
+    let parsed = parse_config_raw(&content).map_err(|err| format!("{}: {err}", path.display()))?;
 
     let base_dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(cwd);
-    config
-        .resolve_banned_terms(base_dir)
+    let (config, rule_sources) = parsed
+        .resolve_rules(base_dir)
         .map_err(|err| format!("{}: {err}", path.display()))?;
+
+    validate_config_globs(&project_root, &config)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+
+    let mut fingerprint_inputs = Vec::with_capacity(1 + rule_sources.len());
+    fingerprint_inputs.push((path.to_string_lossy().into_owned(), content));
+    fingerprint_inputs.extend(rule_sources);
 
     Ok(LoadedConfig {
         path: Some(path),
         project_root,
         is_user_fallback,
         has_schema_header,
+        fingerprint_inputs,
         config,
     })
 }
 
-/// Walks upward from `start` looking for `.sloplint.toml`.
-/// Stops AFTER checking the directory containing `.git` (closed boundary) and
-/// BEFORE checking `$HOME` / `%USERPROFILE%` (open boundary, so `~/.sloplint.toml`
-/// always acts as user fallback rather than project config).
+/// Parses `.sloplint.toml` from memory and validates rules when no external `rule-files` are declared.
+pub fn parse_config_str(input: &str) -> Result<Config, String> {
+    let parsed = parse_config_raw(input)?;
+    if parsed.config.rule_files.is_empty() {
+        parsed.finalize(Vec::new())
+    } else {
+        Ok(parsed.config)
+    }
+}
+
+fn parse_config_raw(input: &str) -> Result<ParsedConfig, String> {
+    let body = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+    let raw: RawConfig = toml::from_str(body).map_err(|err| err.to_string())?;
+
+    if raw.rule_files.iter().any(String::is_empty) {
+        return Err("`rule-files` cannot contain empty paths".to_string());
+    }
+
+    let mut inline_rules = Vec::with_capacity(raw.rule.len());
+    for raw_rule in raw.rule {
+        inline_rules.push(raw_rule.into_rule()?);
+    }
+
+    let mut per_file_ignores = Vec::with_capacity(raw.per_file_ignores.len());
+    for (glob, rules) in raw.per_file_ignores {
+        if glob.trim().is_empty() {
+            return Err("empty glob key in `[per-file-ignores]`".to_string());
+        }
+        if rules.is_empty() {
+            return Err(format!("`per-file-ignores.{glob}` cannot be empty"));
+        }
+        if rules.iter().any(|r| r.trim().is_empty()) {
+            return Err(format!(
+                "`per-file-ignores.{glob}` cannot contain empty rule IDs"
+            ));
+        }
+        let mut dedup = Vec::with_capacity(rules.len());
+        for r in rules {
+            if !dedup.contains(&r) {
+                dedup.push(r);
+            }
+        }
+        per_file_ignores.push((glob, dedup));
+    }
+
+    let baseline = raw.baseline.filter(|s| !s.trim().is_empty());
+
+    Ok(ParsedConfig {
+        config: Config {
+            include: raw.include,
+            exclude: raw.exclude,
+            baseline,
+            cache: raw.cache,
+            fail_on: raw.fail_on,
+            rule_files: raw.rule_files,
+            suppressions: raw.suppressions,
+            builtins: BuiltinSeverities::default(),
+            zh_slash: ZhSlashConfig::default(),
+            list_semicolons: ListSemicolonsConfig::default(),
+            forbid_cjk_comments: ForbidCjkCommentsConfig::default(),
+            per_file_ignores,
+            resolved_rules: Vec::new(),
+            custom_hints: BTreeMap::new(),
+            custom_agent_hints: BTreeMap::new(),
+        },
+        inline_rules,
+        raw_rule_severities: raw.rules,
+        raw_overrides: raw.overrides,
+    })
+}
+
 pub(crate) fn find_project_config_upward(start: &Path) -> Option<PathBuf> {
-    let home = env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from);
+    let home = dirs::home_dir();
 
     let mut current = Some(start);
     while let Some(dir) = current {
@@ -442,30 +828,29 @@ fn find_user_fallback_config() -> Option<PathBuf> {
     {
         candidates.push(PathBuf::from(xdg).join("sloplint").join("sloplint.toml"));
     }
-
-    if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))
-        && !home.is_empty()
-    {
-        let home_dir = PathBuf::from(home);
+    if let Some(home_dir) = dirs::home_dir() {
         candidates.push(
             home_dir
                 .join(".config")
                 .join("sloplint")
                 .join("sloplint.toml"),
         );
-        if let Some(appdata) = env::var_os("APPDATA")
-            && !appdata.is_empty()
-        {
-            candidates.push(
-                PathBuf::from(appdata)
-                    .join("sloplint")
-                    .join("sloplint.toml"),
-            );
-        }
+    }
+    if let Some(cfg_dir) = dirs::config_dir() {
+        candidates.push(cfg_dir.join("sloplint").join("sloplint.toml"));
+    }
+    if let Some(home_dir) = dirs::home_dir() {
         candidates.push(home_dir.join(DEFAULT_CONFIG_FILE));
     }
 
     candidates.into_iter().find(|path| path.is_file())
+}
+
+fn normalize_windows_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
 }
 
 fn paths_equal_aware(a: &Path, b: &Path) -> bool {
@@ -477,14 +862,7 @@ fn paths_equal_aware(a: &Path, b: &Path) -> bool {
     {
         return true;
     }
-    if cfg!(windows) {
-        a.to_string_lossy()
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .eq_ignore_ascii_case(b.to_string_lossy().replace('\\', "/").trim_end_matches('/'))
-    } else {
-        false
-    }
+    cfg!(windows) && normalize_windows_path(a) == normalize_windows_path(b)
 }
 
 fn is_ancestor_path(ancestor: &Path, child: &Path) -> bool {
@@ -497,16 +875,8 @@ fn is_ancestor_path(ancestor: &Path, child: &Path) -> bool {
         return true;
     }
     if cfg!(windows) {
-        let a = ancestor
-            .to_string_lossy()
-            .replace('\\', "/")
-            .to_ascii_lowercase();
-        let a = a.trim_end_matches('/');
-        let c = child
-            .to_string_lossy()
-            .replace('\\', "/")
-            .to_ascii_lowercase();
-        let c = c.trim_end_matches('/');
+        let a = normalize_windows_path(ancestor);
+        let c = normalize_windows_path(child);
         c == a || c.starts_with(&format!("{a}/"))
     } else {
         false
@@ -518,7 +888,7 @@ pub fn validate_config_globs(cwd: &Path, config: &Config) -> Result<(), String> 
         ("include", &config.include),
         ("exclude", &config.exclude),
         (
-            "forbid-cjk-comments.paths",
+            "override.forbid-cjk-comments.paths",
             &config.forbid_cjk_comments.paths,
         ),
     ] {
@@ -553,413 +923,95 @@ fn validate_glob_slice(cwd: &Path, field: &str, list: &[String]) -> Result<(), S
     Ok(())
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum TomlValue {
-    Bool(bool),
-    Int(usize),
-    Str(String),
-    StringArray(Vec<String>),
-}
-
-/// Parses a strict subset of TOML tailored to `.sloplint.toml`, rejecting unknown tables,
-/// unknown keys, and duplicate tables or keys.
-pub fn parse_config_str(input: &str) -> Result<Config, String> {
-    let mut config = Config::default();
-    let mut section = String::new();
-    let mut seen_tables: HashSet<String> = HashSet::new();
-    let mut seen_keys: HashSet<(String, String)> = HashSet::new();
-
-    let lines: Vec<&str> = input
-        .strip_prefix('\u{FEFF}')
-        .unwrap_or(input)
-        .lines()
-        .collect();
-
-    let mut idx = 0;
-    while idx < lines.len() {
-        let line_no = idx + 1;
-        let stripped = strip_toml_comment(lines[idx]).trim();
-        if stripped.is_empty() {
-            idx += 1;
-            continue;
-        }
-
-        if stripped.starts_with('[') {
-            if !stripped.ends_with(']') || stripped.starts_with("[[") {
-                return Err(format!("line {line_no}: invalid table header `{stripped}`"));
-            }
-            let name = stripped[1..stripped.len() - 1].trim();
-            if !SCHEMA_ALL_TABLES.contains(&name) {
-                let hint = format_did_you_mean(name, SCHEMA_ALL_TABLES);
-                return Err(format!(
-                    "line {line_no}: unknown configuration table `[{name}]`{hint}"
-                ));
-            }
-            if !seen_tables.insert(name.to_string()) {
-                return Err(format!(
-                    "line {line_no}: duplicate configuration table `[{name}]`"
-                ));
-            }
-            section = name.to_string();
-            idx += 1;
-            continue;
-        }
-
-        if section == "banned-terms.terms" {
-            let (term, note) = parse_term_assignment(stripped, line_no)?;
-            if !seen_keys.insert((section.clone(), term.clone())) {
-                return Err(format!(
-                    "line {line_no}: duplicate term `{term}` in `[banned-terms.terms]`"
-                ));
-            }
-            config.banned_terms.terms.push(BannedTerm { term, note });
-            idx += 1;
-            continue;
-        }
-
-        if section == "per-file-ignores" {
-            let (glob, rest) = parse_toml_key(stripped, line_no)?;
-            if glob.trim().is_empty() {
-                return Err(format!(
-                    "line {line_no}: empty glob key in `[per-file-ignores]`"
-                ));
-            }
-            let rest = rest.trim_start();
-            let Some(after_eq) = rest.strip_prefix('=') else {
-                return Err(format!(
-                    "line {line_no}: expected `=` after glob `{glob}` in `[per-file-ignores]`"
-                ));
-            };
-            let rhs = collect_multiline_rhs(&lines, &mut idx, after_eq.trim(), &glob, line_no)?;
-            if !seen_keys.insert((section.clone(), glob.clone())) {
-                return Err(format!(
-                    "line {line_no}: duplicate glob `{glob}` in `[per-file-ignores]`"
-                ));
-            }
-            let value = parse_toml_value(&rhs, line_no)?;
-            let TomlValue::StringArray(raw_rules) = value else {
-                return Err(format!(
-                    "line {line_no}: `per-file-ignores.{glob}` must be an array of rule IDs"
-                ));
-            };
-            if raw_rules.is_empty() {
-                return Err(format!(
-                    "line {line_no}: `per-file-ignores.{glob}` cannot be empty"
-                ));
-            }
-            let mut rules = Vec::with_capacity(raw_rules.len());
-            for raw_rule in raw_rules {
-                let rule = RuleId::parse(&raw_rule).ok_or_else(|| {
-                    let hint = format_did_you_mean(&raw_rule, RuleId::ALL_NAMES);
-                    format!(
-                        "line {line_no}: unknown rule `{raw_rule}` in `[per-file-ignores]`{hint}"
-                    )
-                })?;
-                if !rules.contains(&rule) {
-                    rules.push(rule);
-                }
-            }
-            config.per_file_ignores.push((glob, rules));
-            idx += 1;
-            continue;
-        }
-
-        let Some((raw_key, raw_rhs)) = stripped.split_once('=') else {
-            return Err(format!("line {line_no}: expected `key = value` assignment"));
-        };
-        let key = raw_key.trim();
-        let rhs = collect_multiline_rhs(&lines, &mut idx, raw_rhs.trim(), key, line_no)?;
-
-        if !seen_keys.insert((section.clone(), key.to_string())) {
-            let full_key = if section.is_empty() {
-                key.to_string()
-            } else {
-                format!("{section}.{key}")
-            };
-            return Err(format!(
-                "line {line_no}: duplicate configuration key `{full_key}`"
-            ));
-        }
-
-        let value = parse_toml_value(&rhs, line_no)?;
-        apply_setting(&mut config, &section, key, value, line_no)?;
-        idx += 1;
-    }
-
-    Ok(config)
-}
-
-fn collect_multiline_rhs(
-    lines: &[&str],
-    idx: &mut usize,
-    initial_rhs: &str,
-    key: &str,
-    line_no: usize,
-) -> Result<String, String> {
-    let mut rhs = initial_rhs.to_string();
-    if rhs.starts_with('[') && !array_is_closed(&rhs) {
-        loop {
-            *idx += 1;
-            if *idx >= lines.len() {
-                return Err(format!("line {line_no}: unterminated array for `{key}`"));
-            }
-            let next_part = strip_toml_comment(lines[*idx]).trim();
-            if !next_part.is_empty() {
-                rhs.push(' ');
-                rhs.push_str(next_part);
-            }
-            if array_is_closed(&rhs) {
-                break;
-            }
-        }
-    }
-    Ok(rhs)
-}
-
-fn apply_setting(
-    config: &mut Config,
-    section: &str,
-    key: &str,
-    value: TomlValue,
-    line_no: usize,
-) -> Result<(), String> {
-    let full_key = if section.is_empty() {
-        key.to_string()
-    } else {
-        format!("{section}.{key}")
-    };
-
-    let expect_bool = |v: TomlValue| match v {
-        TomlValue::Bool(b) => Ok(b),
-        _ => Err(format!("line {line_no}: `{full_key}` must be a boolean")),
-    };
-    let expect_int = |v: TomlValue| match v {
-        TomlValue::Int(n) => Ok(n),
-        _ => Err(format!(
-            "line {line_no}: `{full_key}` must be a non-negative integer"
-        )),
-    };
-    let expect_string = |v: TomlValue| match v {
-        TomlValue::Str(s) => Ok(s),
-        _ => Err(format!("line {line_no}: `{full_key}` must be a string")),
-    };
-    let expect_array = |v: TomlValue| match v {
-        TomlValue::StringArray(arr) => Ok(arr),
-        _ => Err(format!(
-            "line {line_no}: `{full_key}` must be an array of strings"
-        )),
-    };
-    let expect_non_empty_array = |v: TomlValue| -> Result<Vec<String>, String> {
-        let arr = expect_array(v)?;
-        if arr.iter().any(|item| item.is_empty()) {
-            return Err(format!(
-                "line {line_no}: `{full_key}` cannot contain empty strings"
-            ));
-        }
-        Ok(arr)
-    };
-
-    match (section, key) {
-        ("", "include") => config.include = expect_array(value)?,
-        ("", "exclude") => config.exclude = expect_array(value)?,
-        ("", "skip-archived-decisions") => config.skip_archived_decisions = expect_bool(value)?,
-        ("rules", "zh-slash") => config.rules.zh_slash = expect_bool(value)?,
-        ("rules", "zh-slash-mixed") => config.rules.zh_slash_mixed = expect_bool(value)?,
-        ("rules", "banned-terms") => config.rules.banned_terms = expect_bool(value)?,
-        ("rules", "list-semicolons") => config.rules.list_semicolons = expect_bool(value)?,
-        ("rules", "forbid-cjk-comments") => {
-            config.rules.forbid_cjk_comments = expect_bool(value)?;
-        }
-        ("zh-slash", "allow") => config.zh_slash.allow = expect_non_empty_array(value)?,
-        ("zh-slash", "hint") => config.zh_slash.hint = Some(expect_string(value)?),
-        ("banned-terms", "terms-files") => {
-            config.banned_terms.terms_files = expect_non_empty_array(value)?;
-        }
-        ("banned-terms", "words") => config.banned_terms.words = expect_non_empty_array(value)?,
-        ("banned-terms", "allow-terms") => {
-            config.banned_terms.allow_terms = expect_non_empty_array(value)?;
-        }
-        ("banned-terms", "allow-phrases") => {
-            config.banned_terms.allow_phrases = expect_non_empty_array(value)?;
-        }
-        ("banned-terms", "hint") => config.banned_terms.hint = Some(expect_string(value)?),
-        ("list-semicolons", "max") => config.list_semicolons.max = expect_int(value)?,
-        ("list-semicolons", "hint") => config.list_semicolons.hint = Some(expect_string(value)?),
-        ("forbid-cjk-comments", "paths") => {
-            config.forbid_cjk_comments.paths = expect_array(value)?;
-        }
-        ("forbid-cjk-comments", "hint") => {
-            config.forbid_cjk_comments.hint = Some(expect_string(value)?);
-        }
-        _ => {
-            let candidates: &[&str] = if section.is_empty() {
-                SCHEMA_TOP_KEYS
-            } else {
-                SCHEMA_SECTION_KEYS
-                    .iter()
-                    .find(|(sec, _)| *sec == section)
-                    .map_or(&[], |(_, keys)| *keys)
-            };
-            let hint = format_did_you_mean(key, candidates);
-            return Err(format!(
-                "line {line_no}: unknown configuration key `{full_key}`{hint}"
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn parse_toml_value(raw: &str, line_no: usize) -> Result<TomlValue, String> {
-    if raw == "true" {
-        return Ok(TomlValue::Bool(true));
-    }
-    if raw == "false" {
-        return Ok(TomlValue::Bool(false));
-    }
-    if raw.starts_with('"') || raw.starts_with('\'') {
-        let (parsed, trailing) = parse_toml_string(raw, line_no)?;
-        if !trailing.trim().is_empty() {
-            return Err(format!(
-                "line {line_no}: unexpected trailing content `{}`",
-                trailing.trim()
-            ));
-        }
-        return Ok(TomlValue::Str(parsed));
-    }
-    if raw.starts_with('[') {
-        if !raw.ends_with(']') {
-            return Err(format!("line {line_no}: malformed array `{raw}`"));
-        }
-        let inner = &raw[1..raw.len() - 1];
-        return parse_string_array(inner, line_no).map(TomlValue::StringArray);
-    }
-    if let Ok(num) = raw.parse::<usize>() {
-        return Ok(TomlValue::Int(num));
-    }
-    Err(format!("line {line_no}: unsupported value `{raw}`"))
-}
-
-/// Returns `" (did you mean `<candidate>`?)"` when `input` is close to a known candidate.
-pub(crate) fn format_did_you_mean(input: &str, candidates: &[&str]) -> String {
-    suggest_closest(input, candidates)
-        .map(|best| format!(" (did you mean `{best}`?)"))
-        .unwrap_or_default()
-}
-
-pub(crate) fn suggest_closest<'a>(input: &str, candidates: &[&'a str]) -> Option<&'a str> {
-    let max_dist = if input.len() <= 4 { 1 } else { 3 };
-    let mut best: Option<(&'a str, usize)> = None;
-    for &candidate in candidates {
-        let dist = edit_distance(input, candidate);
-        if dist <= max_dist && best.is_none_or(|(_, best_dist)| dist < best_dist) {
-            best = Some((candidate, dist));
-        }
-    }
-    best.map(|(cand, _)| cand)
-}
-
-fn edit_distance(a: &str, b: &str) -> usize {
-    let a_chars: Vec<char> = a.chars().collect();
-    let b_chars: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
-    let mut curr = vec![0; b_chars.len() + 1];
-    for (i, &ac) in a_chars.iter().enumerate() {
-        curr[0] = i + 1;
-        for (j, &bc) in b_chars.iter().enumerate() {
-            let cost = usize::from(ac != bc);
-            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    prev[b_chars.len()]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_full_multiline_config_with_terms_files_inline_terms_and_per_file_ignores() {
+    fn parses_v2_config_with_overrides_suppressions_and_inline_rules() {
         let src = r#"
 #:schema https://raw.githubusercontent.com/Cattle0Horse/sloplint/main/schema/sloplint.schema.json
-exclude = [
-  "src/content/**", # blog posts
-  'vendor/**',
-]
-skip-archived-decisions = false
+exclude = ["vendor/**"]
+baseline = ".sloplint-baseline.json"
+cache = false
+fail-on = "warn"
+
+[suppressions]
+require-reason = true
+unused = "error"
+hotspot-threshold = 3
 
 [rules]
-zh-slash = true
-zh-slash-mixed = false
-forbid-cjk-comments = true
+zh-slash = "error"
+forbid-cjk-comments = "error"
+custom-jargon = "warn"
 
-[banned-terms]
-terms-files = ["./terms/a.toml", "./terms/b.toml"]
-allow-terms = ["秒级"]
-allow-phrases = ["悬浮卡片"]
-hint = "误报请补入 dotfiles 词库"
+[override.zh-slash]
+mixed = false
+allow = ["I/O"]
 
-[banned-terms.terms]
-"演示站" = "个人博客"
-"切月" = ""
-
-[list-semicolons]
-max = 3
-hint = ""
-
-[forbid-cjk-comments]
+[override.forbid-cjk-comments]
 paths = ["src/**"]
 
+[override.custom-jargon]
+allow-words = ["护栏"]
+allow-phrases = ["悬浮卡片"]
+unless = ["示例"]
+hint = "改为直白中文"
+
 [per-file-ignores]
-"docs/legacy/**" = ["zh-slash", "list-semicolons"]
+"docs/legacy/**" = ["zh-slash", "custom-jargon"]
+"tests/fixtures/**" = ["*"]
+
+[[rule]]
+id = "custom-jargon"
+severity = "error"
+scope = ["prose", "comment"]
+words = ["护栏", "浮卡"]
+bad = ["点击浮卡查看"]
+ok = ["打开悬浮卡片查看"]
 "#;
-        let cfg = parse_config_str(src).expect("valid config");
-        assert_eq!(cfg.exclude, vec!["src/content/**", "vendor/**"]);
-        assert!(!cfg.skip_archived_decisions);
-        assert!(!cfg.rules.zh_slash_mixed);
-        assert!(cfg.rules.forbid_cjk_comments);
-        assert_eq!(
-            cfg.banned_terms.terms_files,
-            vec!["./terms/a.toml", "./terms/b.toml"]
-        );
-        assert_eq!(cfg.banned_terms.allow_terms, vec!["秒级"]);
-        assert_eq!(cfg.banned_terms.allow_phrases, vec!["悬浮卡片"]);
-        assert_eq!(
-            cfg.effective_hint(RuleId::BannedTerms),
-            Some("误报请补入 dotfiles 词库")
-        );
-        assert_eq!(cfg.effective_hint(RuleId::ListSemicolons), None);
-        assert!(cfg.effective_hint(RuleId::ZhSlash).is_some());
-        assert_eq!(
-            cfg.banned_terms.terms,
-            vec![
-                BannedTerm::new("演示站", Some("个人博客")),
-                BannedTerm::new("切月", None::<&str>),
-            ]
-        );
-        assert_eq!(cfg.list_semicolons.max, 3);
+        let cfg = parse_config_str(src).expect("valid v2 config");
+        assert_eq!(cfg.baseline.as_deref(), Some(".sloplint-baseline.json"));
+        assert!(!cfg.cache);
+        assert_eq!(cfg.fail_on, FailOn::Warn);
+        assert_eq!(cfg.suppressions.unused, Severity::Error);
+        assert_eq!(cfg.suppressions.hotspot_threshold, 3);
+        assert!(!cfg.zh_slash.mixed);
+        assert_eq!(cfg.zh_slash.allow, vec!["I/O"]);
         assert_eq!(cfg.forbid_cjk_comments.paths, vec!["src/**"]);
-        assert_eq!(
-            cfg.per_file_ignores,
-            vec![(
-                "docs/legacy/**".to_string(),
-                vec![RuleId::ZhSlash, RuleId::ListSemicolons]
-            )]
-        );
+        assert_eq!(cfg.resolved_rules.len(), 1);
+        assert_eq!(cfg.resolved_rules[0].severity, Severity::Warn);
+        assert_eq!(cfg.resolved_rules[0].allow_phrases, vec!["悬浮卡片"]);
+        assert_eq!(cfg.resolved_rules[0].unless, vec!["示例"]);
+        assert_eq!(cfg.validate_rule_examples().expect("examples pass"), 2);
     }
 
     #[test]
-    fn rejects_unknown_duplicate_and_empty_config_entries_with_suggestions() {
-        let err = parse_config_str("[rules]\nzh_slash = true\n").expect_err("typo rejected");
+    fn rejects_unknown_keys_duplicate_ids_and_invalid_overrides() {
+        let err = parse_config_str("[rules]\nzh_slash = \"error\"\n").expect_err("typo");
         assert!(err.contains("did you mean `zh-slash`"), "{err}");
 
-        let err = parse_config_str("[rule]\nzh-slash = true\n").expect_err("table typo rejected");
-        assert!(err.contains("did you mean `rules`"), "{err}");
+        let err = parse_config_str("[[rule]]\nid = \"zh-slash\"\nwords = [\"a\"]\n")
+            .expect_err("builtin conflict");
+        assert!(err.contains("conflicts with a built-in"), "{err}");
 
-        assert!(parse_config_str("[rules]\nzh-slash = true\n[rules]\n").is_err());
-        assert!(parse_config_str("[rules]\nzh-slash = true\nzh-slash = false\n").is_err());
-        assert!(parse_config_str("[banned-terms]\nwords = [\"\"]\n").is_err());
-        assert!(parse_config_str("[banned-terms]\nhint = true\n").is_err());
-        assert!(parse_config_str("[list-semicolons]\nmax = true\n").is_err());
+        let err = parse_config_str("[override.zh-slash]\nmax = 3\n").expect_err("wrong override");
+        assert!(err.contains("only accepts"), "{err}");
+
+        // `apply_rule_filters` enables an off-by-default rule via `--rule`, disables via
+        // `--ignore-rule`, and suggests audit rule IDs on typos.
+        let mut cfg = Config::default();
+        cfg.apply_rule_filters(&["forbid-cjk-comments".to_string()], &[])
+            .expect("enable only forbid-cjk-comments");
+        assert_eq!(cfg.builtins.forbid_cjk_comments, Severity::Error);
+        assert_eq!(cfg.builtins.zh_slash, Severity::Off);
+        assert!(!cfg.suppressions.require_reason);
+
+        let mut cfg2 = Config::default();
+        let err = cfg2
+            .apply_rule_filters(&[], &["suppression-reasn".to_string()])
+            .expect_err("typo in audit rule");
+        assert!(err.contains("did you mean `suppression-reason`"), "{err}");
     }
 }

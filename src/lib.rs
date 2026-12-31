@@ -1,19 +1,22 @@
 //! Static linter for LLM expression quirks, jargon, and comment quality in docs and code.
 //!
 //! Architecture layers (strictly acyclic, top-down only):
-//! - `cli`: process/CLI entrypoint, subcommand routing, diagnostics formatting, Antigravity Stop hook
-//! - `files`: `.gitignore`-aware file discovery (`ignore`), Git diff scope, batch file I/O
-//! - `config` + `json`: strict dependency-free TOML configuration and JSON helpers
-//! - `lint`: pure in-memory Markdown/comment scanners, term dictionary parser, and rule checkers
+//! - `cli`: process/CLI entrypoint (`clap`), subcommand routing, interactive `tune` (`toml_edit`), Antigravity Stop hook
+//! - `files`: `.gitignore`-aware discovery (`ignore`), Git diff scope, `sha2` baseline, local file cache, batch I/O
+//! - `config`: `.sloplint.toml` (`serde` + `toml`) configuration and rule pack loader
+//! - `lint`: pure in-memory Markdown/comment scanners, declarative rule parser/engine, clustering
 
 #[doc(hidden)]
 pub mod cli;
 pub mod config;
 mod files;
-mod json;
 mod lint;
 
 pub use lint::{
-    BannedTerm, CommentStyle, Diagnostic, FileKind, LintOptions, RuleId, RuleInfo, TermsDictionary,
-    all_rules, lint_text, parse_terms_dictionary, parse_terms_toml,
+    BuiltinRule, ClusterItem, CommentStyle, DeclarativeMatcher, DeclarativeRule, Diagnostic,
+    FailOn, FileKind, LintOptions, LintReport, MatchPosition, PhraseCandidate, PhraseImpact,
+    RULE_SUPPRESSION_REASON, RULE_TABLE_KEYS, RULE_UNUSED_SUPPRESSION, RULES_SCHEMA_URL, RuleInfo,
+    RuleScope, Severity, StopBoundary, SuppressionPolicy, SuppressionRecord, WordEntry, all_rules,
+    cluster_rule_hits, lint_text, lint_text_report, parse_rules_file, preview_impact,
+    test_declarative_rule,
 };

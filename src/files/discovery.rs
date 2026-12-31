@@ -13,6 +13,8 @@ use ignore::{
 
 use crate::lint::{CommentStyle, FileKind};
 
+use super::GitFiles;
+
 const DEFAULT_IGNORED_DIRS: &[&str] = &[
     ".git",
     ".hg",
@@ -395,8 +397,6 @@ pub(crate) fn collect_targets(
         skipped_by_filters,
     })
 }
-
-use super::GitFiles;
 
 /// Filters Git repo-root-relative paths against `cwd`, include/exclude rules anchored at
 /// `glob_root`, and supported file types.

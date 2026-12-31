@@ -1,8 +1,12 @@
-//! Batch linting I/O boundary, staged Git object reads, and parallel file processing.
+//! Batch linting I/O boundary, staged Git object reads, baseline filtering, and file caching.
 
+pub(crate) mod baseline;
+mod cache;
 mod discovery;
+mod hash;
 
 use std::{
+    collections::HashSet,
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -13,10 +17,14 @@ use std::{
 use ignore::overrides::Override;
 
 use crate::{
-    config::Config,
-    lint::{CompiledLintPlan, Diagnostic, DisableFilter, FileLintOverrides, LintPlanSpec, RuleId},
+    config::{Config, LoadedConfig},
+    lint::{
+        CompiledLintPlan, Diagnostic, DisableFilter, FileLintOverrides, LintPlanSpec, Severity,
+        SuppressionRecord,
+    },
 };
 
+use cache::{CachedFileRecord, FileCache, compute_config_hash, hash_file_content};
 pub(crate) use discovery::{
     LintTarget, TargetSource, build_positive_overrides, canonicalize_dir, canonicalize_parent,
     classify_path, clean_lexical_path, collect_targets, filter_git_paths, normalize_display_path,
@@ -32,14 +40,26 @@ const MAX_WORKERS: usize = 4;
 
 #[derive(Debug, Clone)]
 pub(crate) struct FileDiagnostic {
+    /// Display path relative to invocation `cwd`.
     pub(crate) path: String,
+    /// Stable project-root-relative path (`/` separated) used for baselines and caching.
+    pub(crate) repo_rel: String,
     pub(crate) diagnostic: Diagnostic,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FileSuppression {
+    pub(crate) path: String,
+    pub(crate) record: SuppressionRecord,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct BatchOutcome {
     pub(crate) checked_files: usize,
+    pub(crate) cached_files: usize,
+    pub(crate) checked_repo_paths: HashSet<String>,
     pub(crate) diagnostics: Vec<FileDiagnostic>,
+    pub(crate) suppressions: Vec<FileSuppression>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +77,14 @@ pub(crate) struct GitFiles {
 }
 
 pub(crate) fn collect_git_files(cwd: &Path, scope: &GitScope) -> Result<GitFiles, String> {
+    if let GitScope::Base(base_ref) = scope
+        && (base_ref.is_empty() || base_ref.starts_with('-'))
+    {
+        return Err(format!(
+            "invalid --base ref `{base_ref}`: cannot be empty or start with `-`"
+        ));
+    }
+
     let top_raw = run_git(cwd, &["rev-parse", "--show-toplevel"])?;
     let top_str = String::from_utf8_lossy(&top_raw).trim().to_string();
     if top_str.is_empty() {
@@ -91,11 +119,6 @@ pub(crate) fn collect_git_files(cwd: &Path, scope: &GitScope) -> Result<GitFiles
             })
         }
         GitScope::Base(base_ref) => {
-            if base_ref.is_empty() || base_ref.starts_with('-') {
-                return Err(format!(
-                    "invalid --base ref `{base_ref}`: cannot be empty or start with `-`"
-                ));
-            }
             let diff_out = run_git(
                 cwd,
                 &[
@@ -131,21 +154,22 @@ pub(crate) fn collect_git_files(cwd: &Path, scope: &GitScope) -> Result<GitFiles
 pub(crate) struct PerFileRuleMatchers {
     glob_root: PathBuf,
     cjk_paths: Option<Override>,
-    per_file_ignores: Vec<(Override, Vec<RuleId>)>,
+    per_file_ignores: Vec<(Override, Vec<String>)>,
 }
 
 impl PerFileRuleMatchers {
     pub(crate) fn compile(glob_root: &Path, config: &Config) -> io::Result<Self> {
         let clean_root = canonicalize_dir(glob_root);
-        let cjk_paths =
-            if config.rules.forbid_cjk_comments && !config.forbid_cjk_comments.paths.is_empty() {
-                Some(build_positive_overrides(
-                    &clean_root,
-                    &config.forbid_cjk_comments.paths,
-                )?)
-            } else {
-                None
-            };
+        let cjk_paths = if config.builtins.forbid_cjk_comments.is_enabled()
+            && !config.forbid_cjk_comments.paths.is_empty()
+        {
+            Some(build_positive_overrides(
+                &clean_root,
+                &config.forbid_cjk_comments.paths,
+            )?)
+        } else {
+            None
+        };
 
         let mut per_file_ignores = Vec::with_capacity(config.per_file_ignores.len());
         for (glob, rules) in &config.per_file_ignores {
@@ -164,18 +188,22 @@ impl PerFileRuleMatchers {
         let owned = strip_prefix_aware(&self.glob_root, path);
         let rel = owned.as_deref().unwrap_or(path);
 
-        let forbid_cjk_comments = if !config.rules.forbid_cjk_comments {
-            false
+        let forbid_cjk_comments = if !config.builtins.forbid_cjk_comments.is_enabled() {
+            Severity::Off
         } else if let Some(ref matcher) = self.cjk_paths {
-            matcher.matched(rel, false).is_whitelist()
+            if matcher.matched(rel, false).is_whitelist() {
+                config.builtins.forbid_cjk_comments
+            } else {
+                Severity::Off
+            }
         } else {
-            true
+            config.builtins.forbid_cjk_comments
         };
 
         let mut ignored_rules = DisableFilter::default();
         for (matcher, rules) in &self.per_file_ignores {
             if matcher.matched(rel, false).is_whitelist() {
-                ignored_rules.merge(&DisableFilter::from_rules(rules));
+                ignored_rules.merge(&DisableFilter::from_rule_names(rules));
             }
         }
 
@@ -188,28 +216,72 @@ impl PerFileRuleMatchers {
 
 pub(crate) fn compile_plan(config: &Config) -> CompiledLintPlan<'_> {
     CompiledLintPlan::compile(LintPlanSpec {
-        zh_slash: config.rules.zh_slash,
-        zh_slash_mixed: config.rules.zh_slash_mixed,
+        zh_slash: config.builtins.zh_slash,
+        zh_slash_mixed: config.zh_slash.mixed,
         zh_slash_allow: &config.zh_slash.allow,
-        banned_terms: config.rules.banned_terms,
-        banned_terms_list: &config.resolved_banned_terms,
-        banned_terms_allow_phrases: &config.resolved_allow_phrases,
-        list_semicolons: config.rules.list_semicolons,
+        list_semicolons: config.builtins.list_semicolons,
         list_semicolons_max: config.list_semicolons.max,
-        skip_archived_decisions: config.skip_archived_decisions,
+        chat_artifacts: config.builtins.chat_artifacts,
+        elision_comments: config.builtins.elision_comments,
+        suppressions: config.suppressions,
+        custom_rules: &config.resolved_rules,
     })
 }
 
-/// Checks a batch of resolved files against `config`, compiling the term automaton once
-/// and parallelizing across up to 4 threads for larger batches while keeping output deterministic.
-pub(crate) fn lint_file_batch(
+struct ChunkOutcome {
+    batch: BatchOutcome,
+    new_cache_entries: Vec<(String, CachedFileRecord)>,
+}
+
+pub(crate) struct CacheRunConfig<'a> {
+    pub(crate) enabled: bool,
+    pub(crate) binary_version: &'a str,
+    pub(crate) only_rules: &'a [String],
+    pub(crate) ignore_rules: &'a [String],
+}
+
+/// Owns the full file-cache lifecycle (`load` -> `lint_file_batch` -> `save`) for a target batch.
+pub(crate) fn lint_targets_cached(
+    cwd: &Path,
+    loaded: &LoadedConfig,
+    targets: &[LintTarget],
+    cache_cfg: &CacheRunConfig<'_>,
+) -> io::Result<BatchOutcome> {
+    let mut cache = if loaded.config.cache && cache_cfg.enabled {
+        let cfg_hash = compute_config_hash(
+            cache_cfg.binary_version,
+            &loaded.fingerprint_inputs,
+            cache_cfg.only_rules,
+            cache_cfg.ignore_rules,
+        );
+        FileCache::load(&loaded.project_root, cache_cfg.binary_version, &cfg_hash)
+    } else {
+        FileCache::disabled()
+    };
+
+    let outcome = lint_file_batch(
+        cwd,
+        &loaded.project_root,
+        targets,
+        &loaded.config,
+        &mut cache,
+    )?;
+    cache.save();
+    Ok(outcome)
+}
+
+/// Checks a batch of resolved files against `config`, compiling rule automatons once,
+/// consulting and updating `cache`, and parallelizing larger batches deterministically.
+fn lint_file_batch(
     cwd: &Path,
     glob_root: &Path,
     targets: &[LintTarget],
     config: &Config,
+    cache: &mut FileCache,
 ) -> io::Result<BatchOutcome> {
     let canon_cwd = canonicalize_dir(cwd);
-    let matchers = PerFileRuleMatchers::compile(glob_root, config)?;
+    let canon_root = canonicalize_dir(glob_root);
+    let matchers = PerFileRuleMatchers::compile(&canon_root, config)?;
     let plan = compile_plan(config);
 
     let workers = if targets.len() >= PARALLEL_THRESHOLD {
@@ -220,15 +292,35 @@ pub(crate) fn lint_file_batch(
         1
     };
 
-    let mut outcome = if workers <= 1 {
-        lint_chunk(&canon_cwd, targets, config, &matchers, &plan)?
+    let (mut outcome, new_entries) = if workers <= 1 {
+        let part = lint_chunk(
+            &canon_cwd,
+            &canon_root,
+            targets,
+            config,
+            &matchers,
+            &plan,
+            cache,
+        )?;
+        (part.batch, part.new_cache_entries)
     } else {
         let chunk_size = targets.len().div_ceil(workers);
-        let results: Vec<io::Result<BatchOutcome>> = thread::scope(|scope| {
+        let cache_ref: &FileCache = cache;
+        let results: Vec<io::Result<ChunkOutcome>> = thread::scope(|scope| {
             let handles: Vec<_> = targets
                 .chunks(chunk_size)
                 .map(|chunk| {
-                    scope.spawn(|| lint_chunk(&canon_cwd, chunk, config, &matchers, &plan))
+                    scope.spawn(|| {
+                        lint_chunk(
+                            &canon_cwd,
+                            &canon_root,
+                            chunk,
+                            config,
+                            &matchers,
+                            &plan,
+                            cache_ref,
+                        )
+                    })
                 })
                 .collect();
             handles
@@ -240,13 +332,24 @@ pub(crate) fn lint_file_batch(
                 .collect()
         });
         let mut combined = BatchOutcome::default();
+        let mut all_new = Vec::new();
         for res in results {
             let part = res?;
-            combined.checked_files += part.checked_files;
-            combined.diagnostics.extend(part.diagnostics);
+            combined.checked_files += part.batch.checked_files;
+            combined.cached_files += part.batch.cached_files;
+            combined
+                .checked_repo_paths
+                .extend(part.batch.checked_repo_paths);
+            combined.diagnostics.extend(part.batch.diagnostics);
+            combined.suppressions.extend(part.batch.suppressions);
+            all_new.extend(part.new_cache_entries);
         }
-        combined
+        (combined, all_new)
     };
+
+    for (repo_rel, rec) in new_entries {
+        cache.insert(repo_rel, rec);
+    }
 
     outcome.diagnostics.sort_by(|a, b| {
         a.path
@@ -255,38 +358,107 @@ pub(crate) fn lint_file_batch(
             .then_with(|| a.diagnostic.col.cmp(&b.diagnostic.col))
             .then_with(|| a.diagnostic.rule.cmp(&b.diagnostic.rule))
     });
+    outcome.suppressions.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then_with(|| a.record.line.cmp(&b.record.line))
+    });
     Ok(outcome)
 }
 
 fn lint_chunk(
     cwd: &Path,
+    project_root: &Path,
     targets: &[LintTarget],
     config: &Config,
     matchers: &PerFileRuleMatchers,
     plan: &CompiledLintPlan<'_>,
-) -> io::Result<BatchOutcome> {
-    let mut outcome = BatchOutcome::default();
+    cache: &FileCache,
+) -> io::Result<ChunkOutcome> {
+    let mut batch = BatchOutcome::default();
+    let mut new_cache_entries = Vec::new();
 
     for target in targets {
         let Some(content) = read_target_text(target)? else {
             continue;
         };
 
-        let overrides = matchers.overrides_for(&target.path, config);
-        let findings = plan.lint_text(&content, target.kind, &overrides);
-        outcome.checked_files += 1;
-        if !findings.is_empty() {
-            let display = normalize_display_path(cwd, &target.path);
-            for diagnostic in findings {
-                outcome.diagnostics.push(FileDiagnostic {
-                    path: display.clone(),
-                    diagnostic,
-                });
+        let display = normalize_display_path(cwd, &target.path);
+        let repo_rel = normalize_display_path(project_root, &target.path);
+        batch.checked_files += 1;
+        batch.checked_repo_paths.insert(repo_rel.clone());
+
+        let can_cache = cache.is_enabled() && matches!(target.source, TargetSource::File);
+        if can_cache {
+            let content_hash = hash_file_content(&content);
+            if let Some(hit) = cache.lookup(&repo_rel, &content_hash) {
+                batch.cached_files += 1;
+                push_file_report(
+                    &mut batch,
+                    &display,
+                    &repo_rel,
+                    hit.diagnostics.clone(),
+                    hit.suppressions.clone(),
+                );
+                continue;
             }
+
+            let overrides = matchers.overrides_for(&target.path, config);
+            let report = plan.lint_report(&content, target.kind, &overrides);
+            new_cache_entries.push((
+                repo_rel.clone(),
+                CachedFileRecord {
+                    content_hash,
+                    diagnostics: report.diagnostics.clone(),
+                    suppressions: report.suppressions.clone(),
+                },
+            ));
+            push_file_report(
+                &mut batch,
+                &display,
+                &repo_rel,
+                report.diagnostics,
+                report.suppressions,
+            );
+        } else {
+            let overrides = matchers.overrides_for(&target.path, config);
+            let report = plan.lint_report(&content, target.kind, &overrides);
+            push_file_report(
+                &mut batch,
+                &display,
+                &repo_rel,
+                report.diagnostics,
+                report.suppressions,
+            );
         }
     }
 
-    Ok(outcome)
+    Ok(ChunkOutcome {
+        batch,
+        new_cache_entries,
+    })
+}
+
+fn push_file_report(
+    batch: &mut BatchOutcome,
+    display: &str,
+    repo_rel: &str,
+    diagnostics: Vec<Diagnostic>,
+    suppressions: Vec<SuppressionRecord>,
+) {
+    for diagnostic in diagnostics {
+        batch.diagnostics.push(FileDiagnostic {
+            path: display.to_string(),
+            repo_rel: repo_rel.to_string(),
+            diagnostic,
+        });
+    }
+    for record in suppressions {
+        batch.suppressions.push(FileSuppression {
+            path: display.to_string(),
+            record,
+        });
+    }
 }
 
 fn read_target_text(target: &LintTarget) -> io::Result<Option<String>> {
@@ -416,7 +588,6 @@ pub(crate) fn parse_porcelain_z(raw: &[u8]) -> Vec<String> {
         if !is_deleted && !path_bytes.is_empty() {
             files.push(String::from_utf8_lossy(path_bytes).into_owned());
         }
-        // Renames/copies emit an extra NUL-terminated original path right after the new path.
         if status.contains(&b'R') || status.contains(&b'C') {
             i += 1;
         }

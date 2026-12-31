@@ -2,25 +2,28 @@
 
 include = []
 exclude = []
-skip-archived-decisions = true
+cache = true
+fail-on = "error"
+rule-files = []
+
+[suppressions]
+require-reason = true
+unused = "warn"
+hotspot-threshold = 5
 
 [rules]
-zh-slash = true
-zh-slash-mixed = true
-banned-terms = true
-list-semicolons = true
-forbid-cjk-comments = true
+zh-slash = "error"
+list-semicolons = "error"
+forbid-cjk-comments = "error"
+chat-artifacts = "error"
+elision-comments = "error"
 
-[zh-slash]
+[override.zh-slash]
+mixed = true
 allow = []
 
-[banned-terms]
-terms-files = []
-allow-terms = []
-allow-phrases = []
-
-[list-semicolons]
+[override.list-semicolons]
 max = 2
 
-[forbid-cjk-comments]
+[override.forbid-cjk-comments]
 paths = ["src/**", "tests/**"]
